@@ -1,0 +1,17 @@
+[package]
+name = "shanraq-iso20022"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shanraq-core.workspace = true
+shanraq-ledger.workspace = true
+shanraq-security = { path = "../shanraq-security" }
+shanraq-runtime = { path = "../shanraq-runtime" }
+roxmltree = "0.21"
+time = { version = "0.3.47", default-features = false }

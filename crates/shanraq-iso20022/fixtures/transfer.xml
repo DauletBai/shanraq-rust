@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.009.001.08">
+  <FICdtTrf>
+    <GrpHdr>
+      <MsgId>MSG-001</MsgId>
+      <CreDtTm>2026-12-18T04:00:00Z</CreDtTm>
+      <NbOfTxs>1</NbOfTxs>
+      <SttlmInf><SttlmMtd>CLRG</SttlmMtd></SttlmInf>
+    </GrpHdr>
+    <CdtTrfTxInf>
+      <PmtId>
+        <EndToEndId>E2E-001</EndToEndId>
+        <TxId>PAY-001</TxId>
+      </PmtId>
+      <IntrBkSttlmAmt Ccy="KZT">250.00</IntrBkSttlmAmt>
+      <Dbtr><FinInstnId><BICFI>SNAAKZK0</BICFI></FinInstnId></Dbtr>
+      <Cdtr><FinInstnId><BICFI>SNBBKZK0</BICFI></FinInstnId></Cdtr>
+    </CdtTrfTxInf>
+  </FICdtTrf>
+</Document>

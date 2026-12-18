@@ -1,0 +1,95 @@
+# Shanraq Rust
+
+A small Rust foundation for exploring central bank settlement and commercial bank participation. The first local example models real-time gross settlement (RTGS) by processing each instruction individually and immediately against synthetic balances.
+
+Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settlement walkthrough](https://shanraq.com/examples/settlement). Use synthetic data only. This research prototype does not process live payments.
+
+## Run offline
+
+Use Rust 1.89 or newer for the full workspace (edition 2024). The optional file journal uses standard file locking and SHA-256. The core, money, in-memory ledger, runtime and RTGS example still target Rust 1.86. The optional [HTTP sandbox](examples/shanraq-http/README.md) adds Hyper, Tokio, Serde and the security crate. Building ring for the signature examples requires a C toolchain. For a fresh checkout, run `cargo fetch --locked` once before full offline testing.
+
+```sh
+cargo run --offline -p shanraq-rtgs-demo
+cargo run --offline -p shanraq-rtgs-demo -- --csv
+cargo test --workspace --offline
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --offline -- -D warnings
+```
+
+The optional `--csv` flag emits the four states used by the website walkthrough. Read a successful run in full before replacing a snapshot.
+
+Each run starts with two fictional participants. Both payments go from Bank A to Bank B. Amounts below are in KZT.
+
+| Event | Bank A | Bank B | Journal entries |
+| --- | ---: | ---: | ---: |
+| Opening | 1,000.00 | 500.00 | 0 |
+| PAY-001 settles for 250.00 | 750.00 | 750.00 | 1 |
+| PAY-001 replays unchanged | 750.00 | 750.00 | 1 |
+| PAY-002 for 900.00 is rejected for insufficient funds | 750.00 | 750.00 | 1 |
+
+The demo checks the closing balances, the single journal posting and the conserved total of KZT 1,500.00. It then recomputes both balances from the opening accounts and journal.
+
+## Financial core
+
+The goal is to make a balance reproducible from an opening state and an ordered journal. The financial rules run without a network, a clock or a database.
+
+- **shanraq-money** and **shanraq-core** are `no_std` crates. The core re-exports monetary types, checks borrowed identifiers (1–64 visible ASCII bytes, case-sensitive) and computes both post-operation balances without mutation or heap allocation.
+- **Amounts** use unsigned 64-bit minor units. USD and KZT each have two decimal places. `Money::from_decimal` accepts digits with an optional one- or two-digit fraction. It rejects signs, spaces, exponents and excess precision. No floating-point or implicit currency conversion is involved.
+- **Rates** use `checked_ratio` with a nonzero denominator. The 128-bit intermediate preserves the product until the last division. Choose `Down`, `Up` or nearest with ties to even (`HalfEven`). A result outside the balance range returns an error.
+- **shanraq-ledger** models participant deposit accounts on the operator's books. A debit decreases the sender's balance and an equal credit increases the receiver's. `JournalEntry::legs()` exposes the pair from one amount and currency. Both legs are checked before insertion. There are no overdrafts, multi-leg batches or foreign exchange operations.
+- **Replay** uses the settled ID, sender, receiver, currency and amount. Identical retries return the original entry with historical balances, even at capacity. A changed instruction under a settled ID conflicts. Rejection reserves no ID.
+- **Commit** runs a supplied persistence callback only for a new, validated entry, before publishing the balances, replay index or journal entry. An error leaves the in-memory state unchanged. Callers must resolve ambiguous storage errors before retrying.
+
+## File journal and recovery
+
+Use a fresh path in a private local directory for the restart example. It computes a fee of 125 basis points on USD 100.00, posts USD 1.25 and verifies the same ID after reopening.
+
+```sh
+work=$(mktemp -d)
+cargo run --locked --offline -p shanraq-journal --example restart -- "$work/fees.journal"
+```
+
+`FileLedger::create` exclusively creates a file. Cooperative writers use a file lock. A 32-byte header binds the format and sorted opening accounts. Each 235-byte record stores three fixed-width identifiers, currency, minor units and a SHA-256 checksum chained to the previous digest, sequence and closing balances. The writer calls `sync_all` before reporting success. An I/O error during commit blocks subsequent reads and writes on that handle. Close it and recover before retrying the same ID.
+
+`FileLedger::open` takes the original opening accounts and a posting limit. It checks the header, replays each record in order, verifies the checksums and reconstructs the ID index. A partial record, invalid transition or mismatched digest stops recovery without rewriting the file. Preserve a damaged file and restore from a trusted copy. Recovery takes time and memory proportional to the number of retained entries.
+
+For rollback detection, keep the result of `checkpoint()` independently in trusted storage. Supply it to `FileLedger::recover` to require the same journal prefix. Changes or loss after the last trusted checkpoint can go undetected. Checksums alone cannot authenticate a writer or detect loss of a whole suffix. File contents are unencrypted. Tests cover process exit, injected write errors, damaged records and competing opens on a local filesystem. They do not simulate a hardware power failure.
+
+## Runtime and transport
+
+`shanraq-runtime` fixes the opening accounts and journal capacity at startup. Clones share a single ledger. A short mutex protects one transfer or snapshot at a time. The caller gets a compact receipt instead of a journal copy. The lock never spans a network operation. After a panic that poisons the mutex, new operations fail closed.
+
+Identifiers are limited to 64 bytes in the runtime. The posting limit bounds retained entries and their replay index. New instructions at capacity return `JournalFull`. Retries still resolve against the original posting. A capacity limit alone cannot bound total process memory.
+
+Follow the [sandbox instructions](examples/shanraq-http/README.md) to start HTTP/1 with three distinct credentials. Each process has a fresh signing identity, in-memory runtime and audit history. The web walkthrough uses only recorded output.
+
+## ISO 20022 messaging
+
+The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruction pacs.009.001.08 profile and returns pacs.002.001.10 statuses. The HTTP example shares the same posting limit, authorization and retry history across JSON and XML. Run the offline exchange with an unused output directory.
+
+```sh
+cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
+```
+
+## Access and audit
+
+The optional `shanraq-security` crate owns a private runtime. Provision one explicit role per actor and token. Readers query balances, operators submit instructions for a specified account pair, and auditors export signed reports. Roles come from startup configuration. Authorization precedes replay lookup. A matching ID cannot bypass the account restrictions.
+
+The service records every decision on these operations, including denials and exact retries. The sequence is authoritative for ordering. Timestamps use the local wall clock. Instruction fingerprints cover the ID, accounts, currency and amount. They are for correlation and do not guarantee anonymity. A bounded window retains the most recent events and the digest of the discarded prefix. Export and retain reports outside the process if you need continuity. A burst of denied requests can exhaust a window. A gap requires investigation.
+
+The file ledger is separate from this HTTP runtime. To test independent verification of a closed journal, run the following from the workspace root.
+
+```sh
+work=$(mktemp -d)
+cargo run --offline --locked -p shanraq-security --example attest -- "$work/example.journal"
+```
+
+The example signs the book ID, posting count and final digest with Ed25519. It drops the writer and private key before calling `FileLedger::inspect` with a shared lock. The verifier compares the entire recomputed checkpoint with the signed one. The verifier must trust the opening accounts, pinned public key, book ID and latest statement independently. An older authentic statement plus its matching file can still pass if the verifier has lost the latest trusted state. The example provides no external custody, key rotation or durable audit archive.
+
+## Consistency checks
+
+`Ledger::rebuild` reconstructs a new ledger from a supplied opening snapshot and ordered entries. It checks each resulting balance and sequence number and reconstructs the index of settled IDs. Duplicate entries, internal gaps and inconsistent historical balances fail the rebuild. Retain a separate trusted checkpoint to detect a missing suffix. The check assumes trusted inputs and cannot authenticate a journal.
+
+## Scope
+
+This educational prototype handles no real payments and connects to no payment networks. The HTTP sandbox and RTGS demo keep state in memory. Only the optional file journal persists accepted entries. There is no production authentication, replicated storage, regulated audit service or bank integration. Use synthetic data only.

@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/shanraq-core",
+    "crates/shanraq-runtime",
+    "examples/shanraq-http",
+    "crates/shanraq-money",
+    "crates/shanraq-ledger",
+    "crates/shanraq-journal",
+    "crates/shanraq-security",
+    "crates/shanraq-iso20022",
+    "examples/shanraq-rtgs-demo",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+publish = false
+
+[workspace.dependencies]
+shanraq-core = { path = "crates/shanraq-core" }
+shanraq-money = { path = "crates/shanraq-money" }
+shanraq-ledger = { path = "crates/shanraq-ledger" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

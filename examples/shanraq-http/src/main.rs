@@ -1,0 +1,52 @@
+//! Loopback-only sandbox. All state is synthetic and disappears on shutdown.
+mod api;
+
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use std::{io, net::Ipv4Addr, time::Duration};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+
+const CONNECTIONS: usize = 16;
+const LIFETIME: Duration = Duration::from_secs(4);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> io::Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let app = api::Sandbox::new(address).map_err(io::Error::other)?;
+    let mut tasks = JoinSet::new();
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    println!("http://{address}");
+    loop {
+        tokio::select! {
+            result = &mut stop => {
+                result?;
+                break;
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                result.map_err(io::Error::other)?;
+            }
+            client = listener.accept(), if tasks.len() < CONNECTIONS => {
+                let (stream, _) = client?;
+                let sandbox = app.clone();
+                tasks.spawn(async move {
+                    // One HTTP/1 request per socket. Bound header, body and response time together.
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .max_headers(32)
+                        .max_buf_size(8192)
+                        .serve_connection(TokioIo::new(stream), service_fn(|req| sandbox.handle(req)));
+                    // A timeout or protocol error closes only this connection.
+                    let _ = timeout(LIFETIME, connection).await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    while let Some(result) = tasks.join_next().await {
+        result.map_err(io::Error::other)?;
+    }
+    Ok(())
+}

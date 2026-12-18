@@ -1,0 +1,14 @@
+[package]
+name = "shanraq-journal"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shanraq-core.workspace = true
+shanraq-ledger.workspace = true
+sha2 = "0.10.9"

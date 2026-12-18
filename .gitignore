@@ -1,0 +1,6 @@
+/target/
+/sample-reports/
+*.journal
+.env
+.env.*
+.DS_Store

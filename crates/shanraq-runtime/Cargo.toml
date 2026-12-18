@@ -1,0 +1,13 @@
+[package]
+name = "shanraq-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shanraq-core.workspace = true
+shanraq-ledger.workspace = true
