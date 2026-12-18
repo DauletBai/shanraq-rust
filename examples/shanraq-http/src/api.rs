@@ -62,7 +62,7 @@ fn response(status: StatusCode, content_type: &'static str, data: impl Into<Byte
         .expect("fixed response headers")
 }
 
-fn failure(status: StatusCode, error: &str) -> Reply {
+pub(crate) fn failure(status: StatusCode, error: &str) -> Reply {
     reply(status, json!({"error":error}))
 }
 
@@ -114,6 +114,14 @@ impl Route {
             "/v1/transfers" => Self::Transfer,
             _ => Self::Unknown,
         }
+    }
+}
+
+fn canonical_sequence(segment: &str) -> usize {
+    if matches!(segment.as_bytes().first(), Some(b'1'..=b'9')) {
+        segment.parse().unwrap_or(0)
+    } else {
+        0
     }
 }
 
@@ -195,7 +203,11 @@ impl Sandbox {
             return Ok(response);
         }
         let response = match route {
-            Route::Health => reply(StatusCode::OK, json!({"status":"ok","synthetic":true})),
+            Route::Health => response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from_static(br#"{"status":"ok","synthetic":true}"#),
+            ),
             Route::Balances => self.access(token, Action::Balances).await,
             Route::Receipt => {
                 let segment = req
@@ -203,11 +215,7 @@ impl Sandbox {
                     .path()
                     .strip_prefix("/v1/receipts/")
                     .unwrap_or_default();
-                let sequence = segment
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n > 0 && n.to_string() == segment)
-                    .unwrap_or(0);
+                let sequence = canonical_sequence(segment);
                 self.access(token, Action::Lookup(sequence)).await
             }
             Route::Audit => self.access(token, Action::Export).await,
@@ -353,6 +361,17 @@ fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
     }
 }
 
+// Preserve the sorted JSON wire order without allocating a Value tree.
+#[derive(serde::Serialize)]
+struct TransferReply<'a> {
+    currency: &'static str,
+    from_after_minor: u64,
+    id: &'a str,
+    replayed: bool,
+    sequence: usize,
+    to_after_minor: u64,
+}
+
 fn post_reply(job: &Job, payment: Option<Payment<'_>>, answer: Result<Answer, Error>) -> Reply {
     let Action::Post { xml, body } = &job.action else {
         unreachable!()
@@ -365,11 +384,14 @@ fn post_reply(job: &Job, payment: Option<Payment<'_>>, answer: Result<Answer, Er
             } else {
                 StatusCode::CREATED
             },
-            json!({
-                "id":payment.expect("validated instruction").id,"sequence":receipt.sequence,"replayed":receipt.replayed,
-                "currency":"KZT","from_after_minor":receipt.from_after.minor_units(),
-                "to_after_minor":receipt.to_after.minor_units()
-            }),
+            TransferReply {
+                currency: "KZT",
+                from_after_minor: receipt.from_after.minor_units(),
+                id: payment.expect("validated instruction").id,
+                replayed: receipt.replayed,
+                sequence: receipt.sequence,
+                to_after_minor: receipt.to_after.minor_units(),
+            },
         ),
         Err(Error::Invalid) => match body {
             Err((code, message)) => failure(*code, message),
@@ -409,19 +431,88 @@ async fn read_body(
             "send a fixed-length body".into(),
         ));
     }
-    if body
-        .size_hint()
-        .upper()
-        .is_none_or(|size| size > limit as u64)
+    let declared = headers[header::CONTENT_LENGTH]
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid body length".to_owned()))?;
+    if declared > limit as u64
+        || body
+            .size_hint()
+            .upper()
+            .is_none_or(|size| size > limit as u64)
     {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("body exceeds {limit} bytes"),
         ));
     }
-    Limited::new(body, limit)
+    let bytes = Limited::new(body, limit)
         .collect()
         .await
-        .map(|data| data.to_bytes())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid request body".into()))
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                String::from("invalid request body"),
+            )
+        })?
+        .to_bytes();
+    if bytes.len() as u64 != declared {
+        return Err((StatusCode::BAD_REQUEST, "incorrect body length".into()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sequence_is_canonical_and_does_not_allocate() {
+        let stats = allocation_counter::measure(|| {
+            for text in [
+                "0",
+                "01",
+                "+1",
+                "-1",
+                "1/",
+                " 1",
+                "１",
+                "18446744073709551616",
+                "",
+            ] {
+                assert_eq!(canonical_sequence(text), 0);
+            }
+            assert_eq!(canonical_sequence(std::hint::black_box("42")), 42);
+        });
+        assert_eq!(stats.count_total, 0);
+    }
+
+    #[test]
+    fn typed_receipt_preserves_wire_format_with_fewer_allocations() {
+        let id = std::hint::black_box("PAY-42");
+        let mut expected = Vec::new();
+        let old = allocation_counter::measure(|| {
+            expected = serde_json::to_vec(&json!({"id":id,"sequence":42,"replayed":false,
+                "currency":"KZT","from_after_minor":99958,"to_after_minor":50042}))
+            .unwrap();
+        });
+        let mut encoded = Vec::new();
+        let new = allocation_counter::measure(|| {
+            encoded = serde_json::to_vec(&TransferReply {
+                currency: "KZT",
+                from_after_minor: 99958,
+                id,
+                replayed: false,
+                sequence: 42,
+                to_after_minor: 50042,
+            })
+            .unwrap();
+        });
+        assert_eq!(encoded, expected);
+        eprintln!(
+            "receipt allocations {} -> {}, requested bytes {} -> {}",
+            old.count_total, new.count_total, old.bytes_total, new.bytes_total
+        );
+        assert!(new.count_total < old.count_total && new.bytes_total < old.bytes_total);
+    }
 }

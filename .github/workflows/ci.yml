@@ -19,6 +19,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --locked --offline --workspace --all-features
+      - name: Repeat HTTP integration tests with the native transport
+        run: SHANRAQ_HTTP_ENGINE=native cargo test --locked --offline -p shanraq-http --all-features --test loopback
       - name: Check automatic failover and mutual TLS over loopback
         run: python3 crates/shanraq-recovery/examples/automatic.py
       - name: Exercise settlement and messaging with synthetic data
@@ -68,4 +70,4 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal
           export RUSTUP_TOOLCHAIN=1.99.0
           cargo fetch --locked
-          python3 run.py --smoke > "$RUNNER_TEMP/cross-smoke.json"
+          python3 run.py --native --smoke > "$RUNNER_TEMP/cross-smoke.json"

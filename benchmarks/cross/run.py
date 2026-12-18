@@ -108,10 +108,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--require-ac", action="store_true")
+    parser.add_argument("--native", action="store_true", help="Include the experimental transport and rotate six positions")
+    parser.add_argument("--reverse", action="store_true", help="Mirror the adapter rotation for a repeat series")
     args = parser.parse_args()
+    adapters = ADAPTERS + (["native"] if args.native else [])
+    if args.reverse:
+        adapters = adapters[::-1]
     rev = fingerprint()
     bins = build()
-    rounds = 1 if args.smoke else 5
+    rounds = 1 if args.smoke else len(adapters)
     report = dict(schema=1, suite="cross-http", rounds=rounds, smoke=args.smoke, source_sha256=rev,
                   cpu=platform.machine(), system=platform.platform(), power=[], cases=[],
                   started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -119,6 +124,8 @@ def main():
                   transport="loopback HTTP/1.1, one request per TCP connection, 1 HTTP worker",
                   latency="connect to EOF, closed loop, nearest rank, ns in request ID order",
                   storage="three local voter journals, grouped writes, synthetic KZT")
+    if args.native:
+        report.update(suite="cross-http-native", adapters=adapters)
     locked = tomllib.loads((HERE / 'Cargo.lock').read_text())['package']
     report['versions'] = {p['name']:p['version'] for p in locked if p['name'] in
                           ('shanraq-http','axum','actix-web','hyper','laravel-rust','tokio')}
@@ -133,7 +140,7 @@ def main():
     supply()
     for profile in ('json','payment'):
         control = None
-        for name in ADAPTERS:
+        for name in adapters:
             print("Checking", profile, name, file=sys.stderr)
             value = sample(bins,name,dict(profile=profile, clients=1, warmup=0, count=1),True)
             if control is None:
@@ -146,7 +153,7 @@ def main():
         for clients in (1,16):
             for warm in (0,16 if args.smoke else 64):
                 group = [dict(profile=profile, clients=clients, warmup=warm, count=count,
-                              adapter=name, runs=[]) for name in ADAPTERS]
+                              adapter=name, runs=[]) for name in adapters]
                 groups.append(group)
                 report['cases'].extend(group)
     for r in range(rounds):

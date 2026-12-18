@@ -30,3 +30,20 @@ All adapters use the same application-level checks, response bytes and required 
 - Before measurement, compare the same valid and invalid responses, including 401, 403, 400, 201, replay and 409. The load client verifies response status, required headers, exact JSON and sequence coverage after collecting timed samples. For each payment case the harness kills the writer, checks all three hash chains and ordered histories, then reopens the book, verifies all receipts, checks replay and conflict semantics and checks balances. A failed check stops the suite.
 - Each case rotates through all five positions over five rounds. Cold starts after address announcement without prior HTTP traffic. Warm uses 64 untimed requests. OS caches stay intact. Startup measures process launch to address announcement. First-request lazy work remains in cold timing. Latency spans connect through EOF. Throughput divides completed requests by elapsed client time. Peak RSS covers the whole server process through the timed run, including startup. The binaries share dependencies, so RSS does not estimate standalone binary size.
 - Combine all successful, matched series from the same source digest and machine. Show median rate, full range and median round p50/p95/p99 using nearest ranks, plus median startup and peak RSS. Report failed attempts separately. Small differences and overlapping ranges do not establish a winner. [Published report](https://shanraq.com/rust/benchmarks#cross).
+
+## Native transport
+
+Use two six-round series to compare the optional native HTTP/1.1 transport with the existing Shanraq router on Hyper. The native path reads from a Tokio socket, validates a bounded request head with httparse, builds an owned request for the same handler, and sends a vectored response. Both Shanraq rows share application routing, receipt encoding and authorization. The JSON fixture uses typed serialization for every participant. The new results cannot isolate a change in speed relative to earlier runs with a different serializer.
+
+Run the following from this directory after the toolchain setup above. On macOS add `--require-ac` to both timed commands. Do not run another workload at the same time.
+
+```sh
+python3 run.py --native --smoke > smoke.json
+python3 run.py --native > native-a.json
+python3 run.py --native --reverse > native-b.json
+python3 compare.py native-a.json native-b.json > comparison.md
+```
+
+Each adapter visits each position once per series. The second series starts in reverse order. The report verifier rejects a smoke run, missing cases, a different source fingerprint, unverified receipts, inconsistent latency statistics and unconfirmed AC power on macOS. It recomputes each rate and percentile from the measured counts, elapsed times and samples. It retains the slowest and fastest rounds.
+
+The allocation test in `shanraq-http` uses a test-only allocator on the calling thread. It measures isolated parsing, routing, header formatting and receipt serialization. The release benchmark uses the normal allocator. Peak RSS is a separate process-level measurement.

@@ -87,7 +87,9 @@ fn main() {
             let n = row["sequence"].as_u64().unwrap();
             assert!((1..=1024).contains(&n));
             sequences.push(n);
-            json!({"id":format!("PAY-{id}"),"sequence":n,"replayed":false,"currency":"KZT","from_after_minor":100000-n,"to_after_minor":50000+n})
+            // Match the stable wire order of the sandbox's typed response.
+            json!({"currency":"KZT","from_after_minor":100000-n,"id":format!("PAY-{id}"),
+                "replayed":false,"sequence":n,"to_after_minor":50000+n})
         } else {
             json!({"sequence":id,"amount_minor":id%100,"currency":"KZT"})
         };

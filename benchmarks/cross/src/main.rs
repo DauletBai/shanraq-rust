@@ -12,6 +12,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use shanraq_http::{
     CONNECTIONS,
     api::{Reply, Route, Sandbox},
+    native,
 };
 use std::{
     convert::Infallible,
@@ -40,19 +41,32 @@ fn fixture(route: Route, method: &str, path: &str) -> Reply {
     } else {
         None
     };
+    #[derive(serde::Serialize)]
+    struct Receipt {
+        sequence: u32,
+        amount_minor: u32,
+        currency: &'static str,
+    }
     let (status, data) = match id {
         Some(id) => (
             200,
-            serde_json::json!({"sequence":id,"amount_minor":id%100,"currency":"KZT"}),
+            Bytes::from(
+                serde_json::to_vec(&Receipt {
+                    sequence: id,
+                    amount_minor: id % 100,
+                    currency: "KZT",
+                })
+                .unwrap(),
+            ),
         ),
-        None => (400, serde_json::json!({"error":"invalid sequence"})),
+        None => (400, Bytes::from_static(br#"{"error":"invalid sequence"}"#)),
     };
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .header("cache-control", "no-store")
         .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::from(serde_json::to_vec(&data).unwrap())))
+        .body(Full::new(data))
         .unwrap()
 }
 
@@ -97,7 +111,7 @@ fn router(kind: &str) -> Option<Router> {
                 .route(POST, post(payment))
                 .route(BAL, get(balances)),
         ),
-        "hyper" | "shanraq" => None,
+        "hyper" | "shanraq" | "native" => None,
         _ => panic!("unknown adapter"),
     }
 }
@@ -161,16 +175,28 @@ async fn main() -> io::Result<()> {
         return server.await;
     }
     let routes = router(&kind);
-    let native = kind == "shanraq";
+    let shanraq = kind == "shanraq";
+    let use_native = kind == "native";
+    let mut idle = Vec::new();
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let mut tasks = JoinSet::new();
+    let mut tasks = JoinSet::<Option<native::Buffer>>::new();
     println!("http://{addr}");
     loop {
         tokio::select! {
-            Some(done)=tasks.join_next(), if !tasks.is_empty()=>done.map_err(io::Error::other)?,
+            Some(done)=tasks.join_next(), if !tasks.is_empty()=>if let Some(buf)=done.map_err(io::Error::other)? {idle.push(buf)},
             client=listener.accept(),if tasks.len()<CONNECTIONS=>{
                 let (socket,_)=client?;
                 socket.set_nodelay(true)?;
+                if use_native {
+                    let mut buffer=idle.pop().unwrap_or_default();
+                    tasks.spawn(async move{
+                        let run=native::serve(socket,&mut buffer,|route,req|handle(route,req.map(Body::new)));
+                        let _=tokio::time::timeout(Duration::from_secs(4),run).await;
+                        buffer.clear();
+                        Some(buffer)
+                    });
+                    continue;
+                }
                 let routes=routes.clone();
                 tasks.spawn(async move{
                     let mut http=http1::Builder::new();
@@ -182,7 +208,7 @@ async fn main() -> io::Result<()> {
                         } else {
                             let _=http.serve_connection(io,service_fn(move |req: Request<hyper::body::Incoming>|async move{
                                 let path=req.uri().path();
-                                let route=if native {Route::resolve(path)} else {
+                                let route=if shanraq {Route::resolve(path)} else {
                                     match path {
                                         POST=>Route::Transfer,
                                         BAL=>Route::Balances,
@@ -195,6 +221,7 @@ async fn main() -> io::Result<()> {
                         }
                     };
                     let _=tokio::time::timeout(Duration::from_secs(4),run).await;
+                    None
                 });
             }
         }

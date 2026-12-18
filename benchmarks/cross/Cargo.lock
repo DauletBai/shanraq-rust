@@ -3019,6 +3019,8 @@ name = "shanraq-http"
 version = "0.1.0"
 dependencies = [
  "http-body-util",
+ "httparse",
+ "httpdate",
  "hyper",
  "hyper-util",
  "serde",

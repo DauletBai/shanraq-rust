@@ -1,7 +1,7 @@
 //! Loopback-only synthetic settlement service with optional file-backed voters.
 #[cfg(feature = "cluster")]
 use shanraq_http::cluster;
-use shanraq_http::{CONNECTIONS, api, local};
+use shanraq_http::{CONNECTIONS, api, local, native};
 
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -23,10 +23,21 @@ async fn main() -> io::Result<()> {
     {
         return local::export();
     }
+    let use_native = match std::env::var("SHANRAQ_HTTP_ENGINE").as_deref() {
+        Ok("native") => true,
+        Ok("hyper") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected native or hyper",
+            ));
+        }
+    };
+    let mut idle = Vec::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let app = api::Sandbox::new(address).map_err(io::Error::other)?;
-    let mut tasks = JoinSet::new();
+    let mut tasks = JoinSet::<Option<native::Buffer>>::new();
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     println!("http://{address}");
@@ -37,11 +48,24 @@ async fn main() -> io::Result<()> {
                 break;
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                result.map_err(io::Error::other)?;
+                if let Some(buf)=result.map_err(io::Error::other)? {idle.push(buf)}
             }
             client = listener.accept(), if tasks.len() < CONNECTIONS => {
                 let (stream, _) = client?;
+                stream.set_nodelay(true)?;
                 let sandbox = app.clone();
+                if use_native {
+                    let mut buffer=idle.pop().unwrap_or_default();
+                    tasks.spawn(async move {
+                        let run=native::serve(stream,&mut buffer,|route,req| async move {
+                            sandbox.dispatch(route,req).await.unwrap()
+                        });
+                        let _=timeout(LIFETIME,run).await;
+                        buffer.clear();
+                        Some(buffer)
+                    });
+                    continue;
+                }
                 tasks.spawn(async move {
                     // One HTTP/1 request per socket. Bound header, body and response time together.
                     let connection = http1::Builder::new()
@@ -51,6 +75,7 @@ async fn main() -> io::Result<()> {
                         .serve_connection(TokioIo::new(stream), service_fn(|req| sandbox.handle(req)));
                     // A timeout or protocol error closes only this connection.
                     let _ = timeout(LIFETIME, connection).await;
+                    None
                 });
             }
         }

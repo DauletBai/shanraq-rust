@@ -29,6 +29,19 @@ for attempt in {1..100}; do
 done
 ```
 
+## Select a transport
+
+Hyper remains the default. Set `SHANRAQ_HTTP_ENGINE=native` on the server command to try the experimental loopback transport. Use `hyper` or unset the variable to switch back. Unknown values fail startup. Both use the same routes, grants, writer, journals and four-second connection deadline. No automatic switching takes place.
+
+The experimental path uses Tokio sockets, httparse and an application-owned response encoder. It accepts one HTTP/1.1 origin-form request per connection, up to 32 headers in 8 KiB, with CRLF framing, one Host and at most one decimal Content-Length. It rejects transfer coding, upgrades, trailers and Expect. Only fixed-length bodies are accepted for posts. The service limits JSON to 1 KiB and XML to 8 KiB. An invalid transport frame never enters the payment writer. Oversized framed submissions pass through the normal permission and audit checks. Keep the sandbox on loopback.
+
+Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
+
+```sh
+SHANRAQ_HTTP_ENGINE=native cargo test --locked --offline -p shanraq-http --all-features
+cargo test --locked --offline -p shanraq-http --lib -- --nocapture
+```
+
 ## Try each role
 
 In the same shell, inspect the startup output and keep the public key from this trusted process. Never accept a verification key from the report itself. The helper passes the header over stdin to keep the token out of curl's argument list.

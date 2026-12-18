@@ -560,3 +560,64 @@ fn anchored_http_restart_checks_file_before_voting_and_recovers_tail() {
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn native_frames_split_headers_and_bodies_before_posting() {
+    let mut cmd = configured(&[]);
+    cmd.env("SHANRAQ_HTTP_ENGINE", "native");
+    let mut server = Server(cmd.spawn().unwrap());
+    let mut address = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    let addr: SocketAddr = address
+        .trim()
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let exchange = |chunks: &[&str]| {
+        let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for c in chunks {
+            conn.write_all(c.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("\r\nconnection: close\r\n"));
+        assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", body.len())));
+        head.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+    let large = " ".repeat(8193);
+    assert_eq!(submit_xml(addr, READER, &large).0, 403);
+    assert_eq!(submit_xml(addr, OP, &large).0, 413);
+    let events = send(addr, "GET /v1/audit", "", "").1;
+    assert_eq!(events["events"][0]["decision"], "forbidden");
+    assert_eq!(events["events"].as_array().unwrap().len(), 3);
+    let head = format!(
+        "{POST} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OP}\r\n{JSON}Content-Length: {}\r\n",
+        FIRST.len()
+    );
+    assert_eq!(
+        exchange(&[&format!(
+            "{head}Content-Length: {}\r\n\r\n{FIRST}",
+            FIRST.len()
+        )]),
+        400
+    );
+    assert_eq!(exchange(&[&format!("{head}\r\n{}", &FIRST[..12])]), 400);
+    assert_eq!(send(addr, "GET /v1/balances", "", "").1["postings"], 0);
+    assert_eq!(
+        exchange(&[&head, "\r", "\n", &FIRST[..12], &FIRST[12..]]),
+        201
+    );
+    assert_eq!(send(addr, POST, JSON, FIRST).0, 200);
+    assert_eq!(send(addr, "GET /v1/balances", "", "").1["postings"], 1);
+}

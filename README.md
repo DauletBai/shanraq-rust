@@ -17,7 +17,7 @@ A small Rust foundation for exploring central bank settlement and commercial ban
 
 Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settlement walkthrough](https://shanraq.com/examples/settlement). Use synthetic data only. This research prototype does not process live payments.
 
-[Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) on synthetic JSON requests and authenticated payments. The [separate benchmark workspace](benchmarks/cross/README.md) uses Rust 1.99 with a pinned dependency graph for Shanraq, Hyper, Axum, Laravel Rust and Actix Web.
+[Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) on synthetic JSON requests and authenticated payments. The [local HTTP sandbox](examples/shanraq-http/README.md#select-a-transport) also offers an experimental HTTP/1.1 transport. Run the [six-way comparison](benchmarks/cross/README.md#native-transport) to keep the Hyper-backed Shanraq control in the same series. The [separate benchmark workspace](benchmarks/cross/README.md) uses Rust 1.99 with a pinned dependency graph for Shanraq, Hyper, Axum, Laravel Rust and Actix Web.
 
 ## Run offline
 
