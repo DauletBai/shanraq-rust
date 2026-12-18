@@ -10,31 +10,109 @@ use shanraq_recovery::{
 use shanraq_security::{Error, Grant, Service};
 use std::{env, fs, io, path::Path};
 
-struct Local([Voter; 3]);
-impl Transport for Local {
-    fn exchange(&mut self, id: u8, request: &Request) -> Option<Reply> {
-        self.0.exchange(id, request)
+use std::{
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread::{Builder, JoinHandle},
+};
+
+// One owner per locked journal. There is at most one unanswered command
+// per lane: only Local can dispatch, and it drains both lanes before returning.
+struct Command {
+    header: Request,
+    batch: Option<Arc<[u8]>>,
+}
+
+struct Lane {
+    jobs: Option<SyncSender<Command>>,
+    replies: Receiver<Option<Reply>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Lane {
+    fn start(id: usize, mut voter: Voter) -> io::Result<Self> {
+        let (jobs, requests) = sync_channel::<Command>(1);
+        let (responses, replies) = sync_channel(1);
+        let worker = Builder::new()
+            .name(format!("local-journal-{id}"))
+            .spawn(move || {
+                while let Ok(job) = requests.recv() {
+                    let result = match job.batch {
+                        Some(payload) => voter.handle_batch(&job.header, &payload),
+                        None => voter.handle(&job.header),
+                    };
+                    if responses.send(result.ok().flatten()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            replies,
+            worker: Some(worker),
+        })
+    }
+
+    fn send(&self, header: Request, batch: Option<Arc<[u8]>>) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|tx| tx.send(Command { header, batch }).is_ok())
+    }
+
+    fn finish(&self, sent: bool) -> Option<Reply> {
+        if !sent {
+            return None;
+        }
+        self.replies.recv().ok().flatten()
     }
 }
 
-// A group has one barrier per active journal. Keep replies in voter order
-// and join every writer before allowing another command on this book.
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Local {
+    lanes: [Lane; 2],
+    inline: Voter,
+}
+
+impl Local {
+    fn new([a, b, inline]: [Voter; 3]) -> io::Result<Self> {
+        Ok(Self {
+            lanes: [Lane::start(0, a)?, Lane::start(1, b)?],
+            inline,
+        })
+    }
+}
+
+impl Transport for Local {
+    fn exchange(&mut self, id: u8, request: &Request) -> Option<Reply> {
+        if id == 2 {
+            return self.inline.handle(request).ok().flatten();
+        }
+        let lane = self.lanes.get(id as usize)?;
+        lane.finish(lane.send(*request, None))
+    }
+}
+
 impl BatchTransport for Local {
     fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
         #[cfg(feature = "latency-profile")]
         let started = std::time::Instant::now();
-        let [a, b, c] = &mut self.0;
-        let send = |node: &mut Voter, i: usize| {
-            node.handle_batch(frames[i].as_ref()?, payload)
-                .ok()
-                .flatten()
-        };
-        let replies = std::thread::scope(|scope| {
-            let x = scope.spawn(|| send(a, 0));
-            let y = scope.spawn(|| send(b, 1));
-            let z = send(c, 2);
-            [x.join().unwrap(), y.join().unwrap(), z]
-        });
+        let [a, b, c] = frames;
+        let [x, y] = &self.lanes;
+        let bytes = Arc::<[u8]>::from(payload);
+        let sent_x = a.is_some_and(|h| x.send(h, Some(bytes.clone())));
+        let sent_y = b.is_some_and(|h| y.send(h, Some(bytes)));
+        let z = c.and_then(|h| self.inline.handle_batch(&h, payload).ok().flatten());
+        let replies = [x.finish(sent_x), y.finish(sent_y), z];
         #[cfg(feature = "latency-profile")]
         crate::latency::VOTERS.elapsed(started);
         replies
@@ -201,5 +279,35 @@ fn start(
         }
         Start::Full | Start::Create => Coordinator::campaign(book, ballot, &mut links)?,
     };
-    Ok(Replicated::new(leader, Local(links))?)
+    Ok(Replicated::new(leader, Local::new(links)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_and_disconnected_lanes_release_all_locks() {
+        let dir = env::temp_dir().join(format!("journal-lanes-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let book = Book {
+            id: "lanes",
+            opening: &crate::api::opening(),
+            limit: crate::api::MAX_POSTINGS,
+        };
+        {
+            let voters = std::array::from_fn(|i| {
+                Voter::create(book, i as u8, &dir.join(format!("voter-{i}.journal"))).unwrap()
+            });
+            let mut net = Local::new(voters).unwrap();
+            let req: Request = std::array::from_fn(|_| 0);
+            assert!(net.exchange(3, &req).is_none());
+            assert_eq!(net.broadcast_batch([None; 3], &[]), [None; 3]);
+            net.lanes[0].jobs.take();
+            assert!(net.exchange(0, &req).is_none());
+            assert_eq!(net.broadcast_batch([Some(req), None, None], &[]), [None; 3]);
+        }
+        drop(start(&dir, book, Start::Full).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

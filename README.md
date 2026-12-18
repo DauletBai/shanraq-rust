@@ -155,7 +155,7 @@ Use [submit_ready](crates/shanraq-recovery/CONSENSUS.md#pipelined-consensus) to 
 
 [shanraq-engine](crates/shanraq-engine) connects the authorized JSON and ISO 20022 service to a dedicated replicated RTGS day. Both formats use the same payment ID. An exact retry returns the original sequence and posting balances. A conflicting instruction cannot overwrite the entry. An unfunded instruction is rejected immediately and never enters the queue.
 
-Replicated HTTP sessions use [group commit](examples/shanraq-http/README.md#group-commit) by default. A single writer drains up to 16 ready requests without a collection delay. It checks account scope, duplicate IDs, XML references and cumulative funds before sending eligible payments to three local journals in parallel. Each receipt describes the balances immediately after its own posting. Reads fence the group.
+Replicated HTTP sessions use [group commit](examples/shanraq-http/README.md#group-commit) by default. The writer adjusts its drain to ready work, up to 16 jobs by default or 48 with keep-alive. It never waits for a group to fill. Two persistent workers handle two local journals and the writer handles the third. It checks account scope, duplicate IDs, XML references and cumulative funds before sending eligible payments to three local journals in parallel. Each receipt describes the balances immediately after its own posting. Reads fence the group.
 
 The HTTP writer now verifies a common prefix across three locked journals at restart. It can also [save and restore a verified snapshot](examples/shanraq-http/README.md#fast-restart). [Compare recovery modes](benchmarks/README.md#http-restart) on identical copies of a synthetic book.
 

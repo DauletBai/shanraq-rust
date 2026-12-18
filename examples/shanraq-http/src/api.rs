@@ -130,12 +130,11 @@ impl Sandbox {
         Self::with_sessions(address, false)
     }
 
-    /// Match the writer to the server's socket budget. At most half of a
-    /// 64-session burst may enter one group, leaving a fresh scheduling
-    /// boundary for queued reads, cancellation checks and follow-up requests.
+    /// Keep a bounded channel independent of client input. Reserve a
+    /// scheduling boundary even when every persistent socket posts at once.
     pub fn with_sessions(address: SocketAddr, sessions: bool) -> Result<Self, Error> {
         let limit = if sessions {
-            crate::SESSION_LIMIT / 2
+            crate::SESSION_LIMIT - crate::CONNECTIONS
         } else {
             crate::CONNECTIONS
         };
@@ -302,14 +301,28 @@ struct Job {
     tx: oneshot::Sender<Reply>,
 }
 
+// Only sample backlog once per drain. The first request never waits for
+// a peer. Round up to a small budget so simultaneous arrivals can still
+// share a commit. try_recv stops immediately when the queue is empty.
+fn drain_budget(ready: usize, capacity: usize) -> usize {
+    let budget = match ready {
+        0..=8 => 8,
+        9..=16 => 16,
+        17..=32 => 32,
+        _ => capacity,
+    };
+    budget.min(capacity).min(shanraq_recovery::MAX_GROUP)
+}
+
 fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
     let limit = queue.max_capacity();
     let mut pending = Vec::with_capacity(limit);
     while let Some(first) = queue.blocking_recv() {
         // Drain only ready work. Reads fence adjacent groups. A cancelled
         // waiter can be skipped until admission, never after submission.
+        let budget = drain_budget(1 + queue.len(), limit);
         let mut next = Some(first);
-        for _ in 0..limit {
+        for _ in 0..budget {
             let Some(job) = next.take().or_else(|| queue.try_recv().ok()) else {
                 break;
             };
@@ -504,6 +517,25 @@ async fn read_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backlog_adjusts_the_drain_without_exceeding_capacity() {
+        for (ready, expected) in [
+            (1, 8),
+            (8, 8),
+            (9, 16),
+            (16, 16),
+            (17, 32),
+            (32, 32),
+            (33, 48),
+            (49, 48),
+        ] {
+            assert_eq!(drain_budget(ready, 48), expected);
+            assert_eq!(drain_budget(ready, 16), expected.min(16));
+        }
+        assert_eq!(drain_budget(5, 2), 2);
+        assert_eq!(drain_budget(200, 200), shanraq_recovery::MAX_GROUP);
+    }
+
     #[test]
     fn sequence_is_canonical_and_does_not_allocate() {
         let stats = allocation_counter::measure(|| {
