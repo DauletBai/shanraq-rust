@@ -92,13 +92,29 @@ def sample(bins, name, case, probe=False):
                 from distributed import verify_journals
                 total = warm + count
                 verify_journals(api.folder / 'voters', total, 1)
+                # Verification is outside timing. Use one reader socket even
+                # for the close control to avoid thousands of TIME_WAIT ports.
+                if mode:
+                    api.env["CROSS_MODE"] = "keep"
                 api.start("--open")
                 api.balances(total)
-                for i, seq in enumerate(prefix+data['sequences'], 1):
-                    row = api.call(f"receipts/{seq}")
-                    require(row["id"] == f"PAY-{i}" and row["sequence"]==seq and
-                            row["from_after_minor"]==100000-seq and row["to_after_minor"]==50000+seq,
-                            "wrong recovered receipt")
+                reader = http.client.HTTPConnection(api.addr, timeout=6) if mode else None
+                try:
+                    for i, seq in enumerate(prefix+data['sequences'], 1):
+                        if reader is None:
+                            row = api.call(f"receipts/{seq}")
+                        else:
+                            reader.request("GET", f"/v1/receipts/{seq}", headers={
+                                "Authorization": "Bearer " + api.env["SHANRAQ_READER_TOKEN"]})
+                            response = reader.getresponse()
+                            require(response.status == 200 and not response.will_close, "reader connection closed")
+                            row = json.load(response)
+                        require(row["id"] == f"PAY-{i}" and row["sequence"] == seq and
+                                row["from_after_minor"] == 100000-seq and row["to_after_minor"] == 50000+seq,
+                                "wrong recovered receipt")
+                finally:
+                    if reader:
+                        reader.close()
                 retry = post(api,200,"OPERATOR")
                 require(retry['replayed'] and retry['sequence']==(prefix+data['sequences'])[0], "bad retry")
                 post(api,409,"OPERATOR",2)
@@ -165,7 +181,7 @@ def main():
         for mode, clients in lanes:
             count = 512 if profile == "json" else 128
             if args.sessions:
-                count = (4096 if clients == 64 else 1024) if profile == "json" else (256 if clients == 64 else 128)
+                count = {1: 1024, 16: 512, 64: 4096}[clients] if profile == "json" else (256 if clients == 64 else 128)
             if args.smoke:
                 count = max(16, 2*clients) if args.sessions else 16
             for warm in (0, 16 if args.smoke and not args.sessions else 64):

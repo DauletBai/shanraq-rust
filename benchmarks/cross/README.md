@@ -64,11 +64,11 @@ Each client sends one request at a time on its own TCP connection. A fresh proce
 | Clients | Connection modes | JSON requests | Synthetic transfers |
 |---:|---|---:|---:|
 | 1 | Keep | 1,024 | 128 |
-| 16 | Keep and close | 1,024 | 128 |
+| 16 | Keep and close | 512 | 128 |
 | 64 | Keep | 4,096 | 256 |
 
 At 16 clients, compare Keep with Close under the same client, payloads, 64-socket server limit and fixed-length response reader. Close opens a new TCP connection per request. Both modes include connection setup when needed and stop at the last response byte. Historical single-use reports timed through EOF and have a different workload. Do not merge the two suites. The 64-client load changes the total request count. Use comparisons within each row of the workload table.
 
-One HTTP worker runs per participant. Native and the Hyper family use a four-second absolute session deadline. Actix uses its four-second idle timeout. Timed requests use neither TLS nor a proxy. All payments go to the same 16-entry writer queue and three local journals. The report checks the measured connection counts, per-round rates, percentiles and recovered receipts. Peak RSS includes process startup. Per-round p99 is sensitive to occasional delays, especially with short samples.
+One HTTP worker runs per participant. Native and the Hyper family use a four-second absolute session deadline. Actix uses its four-second idle timeout. Timed requests use neither TLS nor a proxy. All payments go to the same 16-entry writer queue and three local journals. After restart, one untimed reader connection checks every payment receipt for each participant, including the Close control. The report checks the measured connection counts, per-round rates, percentiles and recovered receipts. Peak RSS includes process startup. Per-round p99 is sensitive to occasional delays, especially with short samples.
 
 For private battery experiments on macOS, omit `--require-ac` on both runs and pass `--local` to `compare.py`. This mode still requires one consistent power source across all checks and Low Power Mode off. Never merge these runs with AC results. The default verifier requires external power on macOS.

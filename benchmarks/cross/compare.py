@@ -47,7 +47,7 @@ def verify(report, local=False):
         check(group in expected and name in NAMES and key not in rows, f"Unexpected case {key}")
         count = 512 if group[0] == "json" else 128
         if sessions:
-            count = (4096 if group[1] == 64 else 1024) if group[0] == "json" else (256 if group[1] == 64 else 128)
+            count = {1: 1024, 16: 512, 64: 4096}[group[1]] if group[0] == "json" else (256 if group[1] == 64 else 128)
         check(case["count"] == count and len(case["runs"]) == 6, f"Wrong load {key}")
         for index, run in enumerate(case["runs"]):
             check(run["errors"] == 0 and run["position"] == (order.index(name)-index) % 6,
