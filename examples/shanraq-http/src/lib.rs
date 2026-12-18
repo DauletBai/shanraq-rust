@@ -5,3 +5,6 @@ pub mod cluster;
 pub mod local;
 pub mod native;
 pub const CONNECTIONS: usize = 16;
+
+/// The bounded payment queue is independent of the number of open sockets.
+pub const SESSION_LIMIT: usize = 64;

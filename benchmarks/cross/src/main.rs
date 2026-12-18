@@ -145,6 +145,13 @@ async fn bridge(route: Route, req: HttpRequest, data: Bytes) -> HttpResponse {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
     let kind = env::var("CROSS_ADAPTER").unwrap();
+    let mode = env::var("CROSS_MODE").unwrap_or_default();
+    let persistent = mode == "keep";
+    let limit = if matches!(mode.as_str(), "keep" | "close") {
+        shanraq_http::SESSION_LIMIT
+    } else {
+        CONNECTIONS
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -166,8 +173,12 @@ async fn main() -> io::Result<()> {
                 .route(BAL, web::get().to(|r, b| bridge(Route::Balances, r, b)))
         })
         .workers(1)
-        .max_connections(CONNECTIONS)
-        .keep_alive(actix_web::http::KeepAlive::Disabled)
+        .max_connections(limit)
+        .keep_alive(if persistent {
+            actix_web::http::KeepAlive::Timeout(Duration::from_secs(4))
+        } else {
+            actix_web::http::KeepAlive::Disabled
+        })
         .disable_signals()
         .listen(listener)?
         .run();
@@ -184,13 +195,13 @@ async fn main() -> io::Result<()> {
     loop {
         tokio::select! {
             Some(done)=tasks.join_next(), if !tasks.is_empty()=>if let Some(buf)=done.map_err(io::Error::other)? {idle.push(buf)},
-            client=listener.accept(),if tasks.len()<CONNECTIONS=>{
+            client=listener.accept(),if tasks.len()<limit=>{
                 let (socket,_)=client?;
                 socket.set_nodelay(true)?;
                 if use_native {
                     let mut buffer=idle.pop().unwrap_or_default();
                     tasks.spawn(async move{
-                        let run=native::serve(socket,&mut buffer,|route,req|handle(route,req.map(Body::new)));
+                        let run=native::serve_session(socket,&mut buffer,persistent,|route,req|handle(route,req.map(Body::new)));
                         let _=tokio::time::timeout(Duration::from_secs(4),run).await;
                         buffer.clear();
                         Some(buffer)
@@ -200,7 +211,7 @@ async fn main() -> io::Result<()> {
                 let routes=routes.clone();
                 tasks.spawn(async move{
                     let mut http=http1::Builder::new();
-                    http.keep_alive(false).max_headers(32).max_buf_size(8192);
+                    http.keep_alive(persistent).max_headers(32).max_buf_size(8192);
                     let io=TokioIo::new(socket);
                     let run=async move {
                         if let Some(routes)=routes{

@@ -60,11 +60,12 @@ def load(api, profile, clients, offset, count):
 
 def sample(bins, name, case, probe=False):
     profile = case['profile']
+    mode = case.get("mode", "")
     pay = profile == 'payment'
     warm, count, clients = case['warmup'], case['count'], case['clients']
     with tempfile.TemporaryDirectory(prefix="cross-") as temp:
         api = Sandbox(bins, Path(temp))
-        api.env.update(CROSS_ADAPTER=name, CROSS_PROFILE=profile)
+        api.env.update(CROSS_ADAPTER=name, CROSS_PROFILE=profile, CROSS_MODE=mode)
         try:
             startup = api.start("--create" if pay else None)
             if probe:
@@ -77,9 +78,13 @@ def sample(bins, name, case, probe=False):
                 else:
                     responses = [api.call("receipts/42"),api.call("receipts/invalid",400)]
                 return responses
-            prefix = load(api, profile, clients, 0, warm)['sequences'] if warm else []
+            prefix = load(api, profile, clients, 0, warm)['sequences'] if warm and not mode else []
             data = load(api, profile, clients, warm, count)
             result = timings(data, count)
+            if mode:
+                expected = clients if mode == "keep" else warm + count
+                require(data["connections"] == expected, "connection count mismatch")
+                result["connections"] = data["connections"]
             peak = api.stop()
             result.update(startup_ns=startup, peak_rss_bytes=peak, errors=0)
             if pay:
@@ -110,7 +115,10 @@ def main():
     parser.add_argument("--require-ac", action="store_true")
     parser.add_argument("--native", action="store_true", help="Include the experimental transport and rotate six positions")
     parser.add_argument("--reverse", action="store_true", help="Mirror the adapter rotation for a repeat series")
+    parser.add_argument("--sessions", action="store_true", help="Compare persistent HTTP and fresh connections with all six adapters")
     args = parser.parse_args()
+    if args.sessions:
+        args.native = True
     adapters = ADAPTERS + (["native"] if args.native else [])
     if args.reverse:
         adapters = adapters[::-1]
@@ -126,6 +134,10 @@ def main():
                   storage="three local voter journals, grouped writes, synthetic KZT")
     if args.native:
         report.update(suite="cross-http-native", adapters=adapters)
+    if args.sessions:
+        report.update(suite="cross-http-sessions",
+                      transport="loopback HTTP/1.1, one HTTP worker, serial requests per lane",
+                      latency="send through fixed-length response, including connect when needed, nearest rank, ns in request ID order")
     locked = tomllib.loads((HERE / 'Cargo.lock').read_text())['package']
     report['versions'] = {p['name']:p['version'] for p in locked if p['name'] in
                           ('shanraq-http','axum','actix-web','hyper','laravel-rust','tokio')}
@@ -142,20 +154,28 @@ def main():
         control = None
         for name in adapters:
             print("Checking", profile, name, file=sys.stderr)
-            value = sample(bins,name,dict(profile=profile, clients=1, warmup=0, count=1),True)
+            value = sample(bins,name,dict(profile=profile, clients=1, warmup=0, count=1, mode="keep" if args.sessions else ""),True)
             if control is None:
                 control = value
             require(value == control, f"mismatched responses: {name}")
     report['preflight'] = True
     groups = []
-    for profile in ('json','payment'):
-        count = 16 if args.smoke else (512 if profile=='json' else 128)
-        for clients in (1,16):
-            for warm in (0,16 if args.smoke else 64):
+    lanes = [("keep", 1), ("keep", 16), ("close", 16), ("keep", 64)] if args.sessions else [("", 1), ("", 16)]
+    for profile in ("json", "payment"):
+        for mode, clients in lanes:
+            count = 512 if profile == "json" else 128
+            if args.sessions:
+                count = (4096 if clients == 64 else 1024) if profile == "json" else (256 if clients == 64 else 128)
+            if args.smoke:
+                count = max(16, 2*clients) if args.sessions else 16
+            for warm in (0, 16 if args.smoke and not args.sessions else 64):
                 group = [dict(profile=profile, clients=clients, warmup=warm, count=count,
                               adapter=name, runs=[]) for name in adapters]
+                if mode:
+                    for case in group:
+                        case["mode"] = mode
                 groups.append(group)
-                report['cases'].extend(group)
+                report["cases"].extend(group)
     for r in range(rounds):
         for group in (groups if r%2==0 else reversed(groups)):
             supply()

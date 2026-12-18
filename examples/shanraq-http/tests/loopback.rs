@@ -33,7 +33,11 @@ fn configured(args: &[&str]) -> Command {
 }
 
 fn start_with(args: &[&str]) -> (Server, SocketAddr) {
-    let mut server = Server(configured(args).spawn().unwrap());
+    start_cmd(&mut configured(args))
+}
+
+fn start_cmd(cmd: &mut Command) -> (Server, SocketAddr) {
+    let mut server = Server(cmd.spawn().unwrap());
     let mut address = String::new();
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut address)
@@ -620,4 +624,93 @@ fn native_frames_split_headers_and_bodies_before_posting() {
     );
     assert_eq!(send(addr, POST, JSON, FIRST).0, 200);
     assert_eq!(send(addr, "GET /v1/balances", "", "").1["postings"], 1);
+}
+
+fn persistent(engine: &str) -> (Server, SocketAddr, BufReader<TcpStream>) {
+    let (server, addr) = start_cmd(
+        configured(&[])
+            .env("SHANRAQ_HTTP_ENGINE", engine)
+            .env("SHANRAQ_HTTP_KEEP_ALIVE", "1"),
+    );
+    let conn = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    (server, addr, BufReader::new(conn))
+}
+
+fn read_reply(socket: &mut BufReader<TcpStream>, status: u16) -> Value {
+    let mut line = String::new();
+    socket.read_line(&mut line).unwrap();
+    assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+    let mut size = None;
+    loop {
+        line.clear();
+        assert!(socket.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            assert!(size.is_none());
+            size = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; size.unwrap()];
+    socket.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn keep_alive_rechecks_grants_and_orders_retries() {
+    for engine in ["native", "hyper"] {
+        let (_server, addr, mut socket) = persistent(engine);
+        let pay = format!(
+            "{POST} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OP}\r\n{JSON}Content-Length: {}\r\n\r\n{FIRST}",
+            FIRST.len()
+        );
+        let denied = format!("GET /v1/balances HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let reader = format!(
+            "GET /v1/balances HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {READER}\r\nConnection: close\r\n\r\n"
+        );
+        // A body and part of the next head can be read in one syscall.
+        write!(socket.get_mut(), "{pay}{}", &denied[..9]).unwrap();
+        assert_eq!(read_reply(&mut socket, 201)["sequence"], 1);
+        write!(socket.get_mut(), "{}{pay}{reader}", &denied[9..]).unwrap();
+        read_reply(&mut socket, 401);
+        assert_eq!(read_reply(&mut socket, 200)["replayed"], true);
+        assert_eq!(read_reply(&mut socket, 200)["postings"], 1);
+        assert!(socket.fill_buf().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn native_close_token_and_bad_frames_stop_dispatch() {
+    for (extra, status) in [
+        ("Connection: keep-alive\r\nConnection: foo, ClOsE\r\n", 200),
+        ("Content-Length: 0\r\nContent-Length: 0\r\n", 400),
+        ("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n", 400),
+    ] {
+        let (_server, addr, mut socket) = persistent("native");
+        let pay = format!(
+            "{POST} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OP}\r\n{JSON}Content-Length: {}\r\n\r\n{FIRST}",
+            FIRST.len()
+        );
+        write!(
+            socket.get_mut(),
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{extra}\r\n{pay}"
+        )
+        .unwrap();
+        read_reply(&mut socket, status);
+        assert!(socket.fill_buf().unwrap().is_empty());
+        assert_eq!(send(addr, "GET /v1/balances", "", "").1["postings"], 0);
+    }
+}
+
+#[test]
+fn keep_alive_idle_sockets_expire() {
+    let (_native, _, mut n) = persistent("native");
+    let (_hyper, _, mut h) = persistent("hyper");
+    for socket in [&mut n, &mut h] {
+        assert!(socket.fill_buf().unwrap().is_empty());
+    }
 }

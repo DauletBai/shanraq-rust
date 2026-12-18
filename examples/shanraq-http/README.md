@@ -33,14 +33,27 @@ done
 
 Hyper remains the default. Set `SHANRAQ_HTTP_ENGINE=native` on the server command to try the experimental loopback transport. Use `hyper` or unset the variable to switch back. Unknown values fail startup. Both use the same routes, grants, writer, journals and four-second connection deadline. No automatic switching takes place.
 
-The experimental path uses Tokio sockets, httparse and an application-owned response encoder. It accepts one HTTP/1.1 origin-form request per connection, up to 32 headers in 8 KiB, with CRLF framing, one Host and at most one decimal Content-Length. It rejects transfer coding, upgrades, trailers and Expect. Only fixed-length bodies are accepted for posts. The service limits JSON to 1 KiB and XML to 8 KiB. An invalid transport frame never enters the payment writer. Oversized framed submissions pass through the normal permission and audit checks. Keep the sandbox on loopback.
+The experimental path uses Tokio sockets, httparse and an application-owned response encoder. It accepts HTTP/1.1 origin-form requests, up to 32 headers in 8 KiB, with CRLF framing, one Host and at most one decimal Content-Length. It rejects transfer coding, upgrades, trailers and Expect. Only fixed-length bodies are accepted for posts. The service limits JSON to 1 KiB and XML to 8 KiB. An invalid transport frame never enters the payment writer. Oversized framed submissions pass through the normal permission and audit checks. Keep the sandbox on loopback.
 
-Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
+Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers by default, or 64 (1 MiB) when persistent connections are enabled. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
 
 ```sh
 SHANRAQ_HTTP_ENGINE=native cargo test --locked --offline -p shanraq-http --all-features
 cargo test --locked --offline -p shanraq-http --lib -- --nocapture
 ```
+
+## Reuse a connection
+
+To opt in, add `SHANRAQ_HTTP_KEEP_ALIVE=1` to the server command above. Set `SHANRAQ_HTTP_ENGINE=native` as well to exercise Shanraq’s own HTTP/1.1 connection loop. The default engine is Hyper. Both allow up to 64 sockets with this option and share one bounded 16-entry payment queue. Set the option to `0` or unset it to restore one request per socket.
+
+Try two public health requests in one curl process. Check the verbose output for reuse.
+
+```sh
+url=$(cat "$work/url")
+curl -v --http1.1 "$url/healthz" "$url/healthz"
+```
+
+The same four-second absolute deadline covers the whole session, including idle time. Send each protected request with its own bearer token. Native processes complete frames in order, including bytes already read from the next request, and ends the session on a framing error or a Connection close token. Never assume that a disconnected write failed. Resolve an uncertain result using the original payment ID.
 
 ## Try each role
 
@@ -165,8 +178,8 @@ The first check requires a complete history from sequence one. For later windows
 
 ## Resource limits
 
-- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections. Grouped writes use up to two additional scoped threads. A full task set pauses acceptance. The operating system may queue other connections.
-- One request per connection. The four-second deadline starts at acceptance and covers request processing and response delivery. A slow client can lose its connection without receiving an HTTP status.
+- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections by default (64 with keep-alive). Grouped writes use up to two additional scoped threads. A full task set pauses acceptance. The operating system may queue other connections.
+- One request per connection by default. The four-second deadline starts at acceptance and covers request processing and response delivery. A slow client can lose its connection without receiving an HTTP status.
 - Up to 32 headers, an 8192-byte HTTP/1 read buffer limit and body limits of 1,024 bytes for JSON and 8,192 bytes for XML.
 - Up to 1024 journal entries. Existing IDs remain available for retries when the journal fills. The example never silently evicts a posting.
 - The audit retains 1024 events in memory, including failed access attempts. Export before older events leave the window.

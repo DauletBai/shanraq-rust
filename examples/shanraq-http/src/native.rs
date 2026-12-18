@@ -1,5 +1,5 @@
-//! Optional HTTP/1.1 transport for the loopback sandbox. One fixed-length
-//! request, one response, then close. No proxy forwarding or protocol upgrades.
+//! Optional HTTP/1.1 transport for the loopback sandbox. Bounded, fixed-length
+//! requests with ordered responses. No proxy forwarding or protocol upgrades.
 use crate::api::{Reply, Route, failure};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode, body::Bytes, header};
@@ -106,25 +106,44 @@ fn parse<'a, 'b>(
 
 type Incoming = Request<Full<Bytes>>;
 
+struct Frame {
+    route: Route,
+    request: Incoming,
+    close: bool,
+}
+
+fn wants_close(headers: &hyper::HeaderMap) -> bool {
+    headers.get_all(header::CONNECTION).iter().any(|v| {
+        v.to_str().map_or(true, |value| {
+            value
+                .split(',')
+                .any(|s| s.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
 async fn receive(
     socket: &mut TcpStream,
     space: &mut [u8],
-) -> Result<(Route, Incoming), StatusCode> {
-    let mut used = 0;
-    // Re-scan only the last three bytes of each fragment for a split terminator.
+    queued: &mut usize,
+    persistent: bool,
+) -> Result<Option<Frame>, StatusCode> {
+    // A single socket read can contain the next request or a prefix of it.
+    let mut used = std::mem::take(queued);
+    let mut start = 0;
     let end = loop {
-        if used == HEAD {
-            return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-        }
-        let n = socket.read(&mut space[used..HEAD]).await.map_err(|_| BAD)?;
-        if n == 0 {
-            return Err(BAD);
-        }
-        let start = used.saturating_sub(3);
-        used += n;
         if let Some(i) = space[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
             break start + i + 4;
         }
+        if used == HEAD {
+            return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+        }
+        start = used.saturating_sub(3);
+        let n = socket.read(&mut space[used..HEAD]).await.map_err(|_| BAD)?;
+        if n == 0 {
+            return if used == 0 { Ok(None) } else { Err(BAD) };
+        }
+        used += n;
     };
     let (head, body) = space.split_at_mut(end);
     let mut fields = [httparse::EMPTY_HEADER; 32];
@@ -141,22 +160,35 @@ async fn receive(
     if n > BODY {
         if request.method() == hyper::Method::POST && matches!(route, Route::Transfer | Route::Xml)
         {
-            return Ok((route, request.map(|_| Full::new(Bytes::new()))));
+            return Ok(Some(Frame {
+                route,
+                request: request.map(|_| Full::new(Bytes::new())),
+                close: true,
+            }));
         }
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let have = used - end;
-    if have > n {
+    let close = !persistent || wants_close(request.headers());
+    if have > n && !persistent {
         return Err(BAD);
     }
-    socket
-        .read_exact(&mut body[have..n])
-        .await
-        .map_err(|_| BAD)?;
-    Ok((
+    if have < n {
+        socket
+            .read_exact(&mut body[have..n])
+            .await
+            .map_err(|_| BAD)?;
+    }
+    let request = request.map(|_| Full::new(Bytes::copy_from_slice(&body[..n])));
+    if have > n && !close {
+        *queued = have - n;
+        space.copy_within(end + n..used, 0);
+    }
+    Ok(Some(Frame {
         route,
-        request.map(|_| Full::new(Bytes::copy_from_slice(&body[..n]))),
-    ))
+        request,
+        close,
+    }))
 }
 
 fn encode(
@@ -164,12 +196,14 @@ fn encode(
     status: StatusCode,
     headers: &hyper::HeaderMap,
     size: usize,
+    close: bool,
 ) -> io::Result<usize> {
     let mut out = Cursor::new(space);
+    let connection = if close { "connection: close\r\n" } else { "" };
     let date = httpdate::HttpDate::from(SystemTime::now());
     write!(
         out,
-        "HTTP/1.1 {status}\r\ndate: {date}\r\nconnection: close\r\ncontent-length: {size}\r\n"
+        "HTTP/1.1 {status}\r\ndate: {date}\r\n{connection}content-length: {size}\r\n"
     )?;
     for (name, value) in headers {
         if matches!(
@@ -198,42 +232,71 @@ async fn deliver(socket: &mut TcpStream, head: &[u8], body: &[u8]) -> io::Result
         }
         IoSlice::advance_slices(&mut rest, n);
     }
-    socket.shutdown().await
+    Ok(())
 }
 
 /// The caller bounds the whole exchange with the same deadline as Hyper.
 pub async fn serve<F: Future<Output = Reply>>(
-    mut socket: TcpStream,
+    socket: TcpStream,
     buffer: &mut Buffer,
     handler: impl FnOnce(Route, Incoming) -> F,
 ) -> io::Result<()> {
+    let mut once = Some(handler);
+    serve_session(socket, buffer, false, move |route, req| {
+        once.take().unwrap()(route, req)
+    })
+    .await
+}
+
+/// Reuse only on complete frames. Each request gets fresh headers and a fresh
+/// authorization decision. The caller enforces an absolute session deadline.
+pub async fn serve_session<F: Future<Output = Reply>>(
+    mut socket: TcpStream,
+    buffer: &mut Buffer,
+    persistent: bool,
+    mut handler: impl FnMut(Route, Incoming) -> F,
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let (reply, head_only) = match receive(&mut socket, &mut buffer.0).await {
-        Ok((route, req)) => {
-            let head_only = req.method() == hyper::Method::HEAD;
-            (handler(route, req).await, head_only)
+    let mut queued = 0;
+    loop {
+        let (reply, head_only, close) =
+            match receive(&mut socket, &mut buffer.0, &mut queued, persistent).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(Frame {
+                    route,
+                    request,
+                    close,
+                })) => {
+                    let head_only = request.method() == hyper::Method::HEAD;
+                    (handler(route, request).await, head_only, close)
+                }
+                Err(status) => (failure(status, "invalid HTTP request"), false, true),
+            };
+        let (parts, body) = reply.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        // Keep any read-ahead intact. At most HEAD bytes can be queued.
+        let output = &mut buffer.0[queued..queued + HEAD];
+        let end = encode(output, parts.status, &parts.headers, bytes.len(), close)?;
+        deliver(
+            &mut socket,
+            &output[..end],
+            if head_only { &[] } else { &bytes },
+        )
+        .await?;
+        if close {
+            socket.shutdown().await?;
+            if !parts.status.is_client_error() {
+                return Ok(());
+            }
+            break;
         }
-        Err(status) => (failure(status, "invalid HTTP request"), false),
-    };
-    let (parts, body) = reply.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let end = encode(
-        &mut buffer.0[..HEAD],
-        parts.status,
-        &parts.headers,
-        bytes.len(),
-    )?;
-    deliver(
-        &mut socket,
-        &buffer.0[..end],
-        if head_only { &[] } else { &bytes },
-    )
-    .await?;
+    }
     // Closing with unread bytes may reset the connection before the peer
     // sees the rejection. After the FIN, discard at most one buffer, briefly.
-    if parts.status.is_client_error() {
+    {
         let drain = async {
             let mut used = 0;
             while used < buffer.0.len() {
@@ -307,7 +370,14 @@ mod tests {
                 let parsed = parse(black_box(raw), &mut fields).unwrap();
                 assert!(matches!(Route::resolve(parsed.path), Route::Transfer));
                 assert_eq!(parsed.length, 42);
-                let n = encode(&mut output, StatusCode::CREATED, &headers, black_box(42)).unwrap();
+                let n = encode(
+                    &mut output,
+                    StatusCode::CREATED,
+                    &headers,
+                    black_box(42),
+                    true,
+                )
+                .unwrap();
                 black_box(&output[..n]);
             }
         });
@@ -315,6 +385,6 @@ mod tests {
         let text = std::str::from_utf8(&output).unwrap();
         assert!(text.starts_with("HTTP/1.1 201 Created\r\n"));
         assert!(text.contains("\r\ncontent-length: 42\r\n"));
-        assert!(encode(&mut output[..20], StatusCode::OK, &headers, 0).is_err());
+        assert!(encode(&mut output[..20], StatusCode::OK, &headers, 0, true).is_err());
     }
 }

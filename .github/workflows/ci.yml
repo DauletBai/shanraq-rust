@@ -71,3 +71,4 @@ jobs:
           export RUSTUP_TOOLCHAIN=1.99.0
           cargo fetch --locked
           python3 run.py --native --smoke > "$RUNNER_TEMP/cross-smoke.json"
+          python3 run.py --sessions --smoke > "$RUNNER_TEMP/sessions-smoke.json"

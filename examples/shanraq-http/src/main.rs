@@ -33,6 +33,21 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
+    let persistent = match std::env::var("SHANRAQ_HTTP_KEEP_ALIVE").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SHANRAQ_HTTP_KEEP_ALIVE must be 0 or 1",
+            ));
+        }
+    };
+    let limit = if persistent {
+        shanraq_http::SESSION_LIMIT
+    } else {
+        CONNECTIONS
+    };
     let mut idle = Vec::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
@@ -50,15 +65,16 @@ async fn main() -> io::Result<()> {
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(buf)=result.map_err(io::Error::other)? {idle.push(buf)}
             }
-            client = listener.accept(), if tasks.len() < CONNECTIONS => {
+            client = listener.accept(), if tasks.len() < limit => {
                 let (stream, _) = client?;
                 stream.set_nodelay(true)?;
                 let sandbox = app.clone();
                 if use_native {
                     let mut buffer=idle.pop().unwrap_or_default();
                     tasks.spawn(async move {
-                        let run=native::serve(stream,&mut buffer,|route,req| async move {
-                            sandbox.dispatch(route,req).await.unwrap()
+                        let service = &sandbox;
+                        let run = native::serve_session(stream, &mut buffer, persistent, |route, req| async move {
+                            service.dispatch(route, req).await.unwrap()
                         });
                         let _=timeout(LIFETIME,run).await;
                         buffer.clear();
@@ -67,9 +83,9 @@ async fn main() -> io::Result<()> {
                     continue;
                 }
                 tasks.spawn(async move {
-                    // One HTTP/1 request per socket. Bound header, body and response time together.
+                    // One absolute deadline also bounds idle and busy keep-alive sockets.
                     let connection = http1::Builder::new()
-                        .keep_alive(false)
+                        .keep_alive(persistent)
                         .max_headers(32)
                         .max_buf_size(8192)
                         .serve_connection(TokioIo::new(stream), service_fn(|req| sandbox.handle(req)));

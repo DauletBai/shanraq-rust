@@ -47,3 +47,28 @@ python3 compare.py native-a.json native-b.json > comparison.md
 Each adapter visits each position once per series. The second series starts in reverse order. The report verifier rejects a smoke run, missing cases, a different source fingerprint, unverified receipts, inconsistent latency statistics and unconfirmed AC power on macOS. It recomputes each rate and percentile from the measured counts, elapsed times and samples. It retains the slowest and fastest rounds.
 
 The allocation test in `shanraq-http` uses a test-only allocator on the calling thread. It measures isolated parsing, routing, header formatting and receipt serialization. The release benchmark uses the normal allocator. Peak RSS is a separate process-level measurement.
+
+## Persistent connections
+
+Run from this directory with the toolchain above. Use the same host and keep other workloads idle. On macOS append `--require-ac` to both timed commands. The sessions suite always includes both Shanraq transports and the other four adapters.
+
+```sh
+python3 run.py --sessions --smoke > smoke.json
+python3 run.py --sessions > sessions-a.json
+python3 run.py --sessions --reverse > sessions-b.json
+python3 compare.py sessions-a.json sessions-b.json > sessions.md
+```
+
+Each client sends one request at a time on its own TCP connection. A fresh process starts each case. The cold case times the initial connection. In the warm case, the same sockets carry 64 untimed requests across the clients before a barrier starts timing. A lost connection fails the case. The client counts socket opens and checks every response including warmup. Only the transport integration tests send pipelined requests.
+
+| Clients | Connection modes | JSON requests | Synthetic transfers |
+|---:|---|---:|---:|
+| 1 | Keep | 1,024 | 128 |
+| 16 | Keep and close | 1,024 | 128 |
+| 64 | Keep | 4,096 | 256 |
+
+At 16 clients, compare Keep with Close under the same client, payloads, 64-socket server limit and fixed-length response reader. Close opens a new TCP connection per request. Both modes include connection setup when needed and stop at the last response byte. Historical single-use reports timed through EOF and have a different workload. Do not merge the two suites. The 64-client load changes the total request count. Use comparisons within each row of the workload table.
+
+One HTTP worker runs per participant. Native and the Hyper family use a four-second absolute session deadline. Actix uses its four-second idle timeout. Timed requests use neither TLS nor a proxy. All payments go to the same 16-entry writer queue and three local journals. The report checks the measured connection counts, per-round rates, percentiles and recovered receipts. Peak RSS includes process startup. Per-round p99 is sensitive to occasional delays, especially with short samples.
+
+For private battery experiments on macOS, omit `--require-ac` on both runs and pass `--local` to `compare.py`. This mode still requires one consistent power source across all checks and Low Power Mode off. Never merge these runs with AC results. The default verifier requires external power on macOS.
