@@ -1,6 +1,15 @@
-# Shanraq Rust
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/brand/readme-pulse-still.svg">
+    <img src="assets/brand/readme-pulse.svg" width="100%" alt="Red Shanraq logo with a heartbeat moving from left to right">
+  </picture>
+</p>
+<h1 align="center">Shanraq Rust — Financial Infrastructure</h1>
 
-[![Shanraq Rust CI](https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml) · [MIT License](LICENSE)
+<p align="center">
+  <a href="https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml"><img src="https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Shanraq Rust CI on main"></a>
+  · <a href="LICENSE">MIT License</a>
+</p>
 
 A small Rust foundation for exploring central bank settlement and commercial bank participation. The first local example models real-time gross settlement (RTGS) by processing each instruction individually and immediately against synthetic balances.
 
