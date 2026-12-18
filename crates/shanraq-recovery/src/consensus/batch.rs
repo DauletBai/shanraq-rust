@@ -48,10 +48,9 @@ impl Voter {
         let mut frame = *header;
         frame[0] = ACCEPT;
         let mut head = self.head;
-        let mut bytes =
-            Vec::with_capacity((payload.len() / command::SIZE) * (frame.len() + head.len()));
-        for (offset, value) in payload.chunks_exact(command::SIZE).enumerate() {
-            let record: &Record = value.try_into().unwrap();
+        let (records, _) = payload.as_chunks::<{ command::SIZE }>();
+        let mut bytes = Vec::with_capacity(records.len() * (frame.len() + head.len()));
+        for (offset, record) in records.iter().enumerate() {
             if !canonical(record) {
                 return Ok(None);
             }
@@ -65,8 +64,8 @@ impl Voter {
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.head = head;
-        for value in payload.chunks_exact(command::SIZE) {
-            self.votes.push((self.ballot, value.try_into().unwrap()));
+        for &record in records {
+            self.votes.push((self.ballot, record));
         }
         self.activity = self.activity.wrapping_add(1);
         self.disabled = false;
@@ -98,8 +97,10 @@ impl Coordinator {
         let replies = net.broadcast_batch(frames, &payload);
         self.collect(&frames, replies, BATCH)?;
         payload
-            .chunks_exact(command::SIZE)
-            .map(|bytes| self.apply_decision(Command::decode(bytes.try_into().unwrap())?))
+            .as_chunks::<{ command::SIZE }>()
+            .0
+            .iter()
+            .map(|bytes| self.apply_decision(Command::decode(bytes)?))
             .collect()
     }
 }
