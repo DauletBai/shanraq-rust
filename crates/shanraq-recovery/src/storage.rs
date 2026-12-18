@@ -192,7 +192,7 @@ impl Book<'_> {
     }
 
     /// Rebuild two new files from a survivor under the ORIGINAL witness lock.
-    /// A single speculative write beyond the commit point is not copied.
+    /// Up to one speculative group beyond the commit point is not copied.
     /// Preserve the survivor and both old files for incident review.
     pub fn failover(
         self,
@@ -204,7 +204,8 @@ impl Book<'_> {
         let count = committed(&mut witness, anchor)?;
         let mut src = reader(survivor)?;
         let size = length(count)?;
-        if !(size..=size.saturating_add(SIZE as u64)).contains(&src.metadata()?.len()) {
+        if !(size..=size.saturating_add((SIZE * MAX_GROUP) as u64)).contains(&src.metadata()?.len())
+        {
             return Err(Error::InvalidData);
         }
         let (day, head) = replay(self, &mut src, count, |_, step| {
@@ -278,12 +279,41 @@ impl MirroredDay {
         Ok(head)
     }
 
-    pub(super) fn commit(&mut self, record: &Record, next: Checkpoint) -> io::Result<()> {
-        self.primary.write_all(record)?;
-        self.standby.write_all(record)?;
+    pub(super) fn publish(
+        &mut self,
+        records: &[u8],
+        digests: &[u8],
+        next: Checkpoint,
+    ) -> Result<(), Error> {
+        self.commit(records, digests).map_err(Error::Uncertain)?;
+        self.head = next;
+        Ok(())
+    }
+
+    fn commit(&mut self, records: &[u8], digests: &[u8]) -> io::Result<()> {
+        self.primary.write_all(records)?;
+        self.standby.write_all(records)?;
+        #[cfg(test)]
+        crash_at("before-primary");
         self.primary.sync_all()?;
+        #[cfg(test)]
+        crash_at("after-primary");
         self.standby.sync_all()?;
-        self.witness.write_all(&next.digest)?;
-        self.witness.sync_all()
+        #[cfg(test)]
+        crash_at("after-standby");
+        self.witness.write_all(digests)?;
+        #[cfg(test)]
+        crash_at("before-witness-sync");
+        self.witness.sync_all()?;
+        #[cfg(test)]
+        crash_at("after-witness-sync");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn crash_at(point: &str) {
+    if std::env::var("SHANRAQ_GROUP_TEST_EXIT").as_deref() == Ok(point) {
+        std::process::exit(19);
     }
 }

@@ -10,7 +10,9 @@ const CCY: usize = 1 + 3 * ID;
 pub(super) const SIZE: usize = CCY + 3 + 8;
 pub(super) type Record = [u8; SIZE];
 
-pub(super) enum Command<'a> {
+/// A single instruction. IDs on decisions refer to the current business day.
+#[derive(Debug)]
+pub enum Command<'a> {
     Submit(Transfer, Priority),
     Reserve(Transfer),
     Confirm(&'a str),
@@ -18,7 +20,9 @@ pub(super) enum Command<'a> {
     Close,
 }
 
-pub(super) enum Outcome {
+/// State observed immediately after this instruction, before any later commands.
+#[derive(Debug)]
+pub enum Outcome {
     Payment(Status),
     Closed(Report),
 }

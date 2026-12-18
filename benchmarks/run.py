@@ -68,6 +68,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="correctness only, not for publication")
     parser.add_argument("--rounds", type=int, default=7, choices=range(3, 32, 2))
+    parser.add_argument("--groups", action="store_true", help="compare durable RTGS group sizes")
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("peak RSS reporting supports macOS and Linux")
@@ -91,8 +92,14 @@ def main():
                   cold="fresh worker, no warm-up, OS cache retained",
                   warm="fresh worker, untimed prefix on the same book or recovery files",
                   cases=[], power=[power()])
+    workloads = CASES
+    if args.groups:
+        workloads = {f"group-{size}": (512, 128) for size in (1, 8, 32, 128)}
+        report.update(suite="group-commit", latency="per payment from submission through reply, including local queue",
+                      arrivals="closed loop, one ready burst per group, no collection wait")
+        report.pop("history_commands")
     jobs = {}
-    for name, (count, warm) in CASES.items():
+    for name, (count, warm) in workloads.items():
         for mode in ("cold", "warm"):
             warmup = 0 if mode == "cold" else (1 if args.smoke else warm)
             case = dict(name=name, mode=mode, count=3 if args.smoke else count,

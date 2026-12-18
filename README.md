@@ -68,6 +68,12 @@ Bank A opens with USD 100.00. A normal payment of USD 300.00 and an urgent payme
 
 Run `python3 benchmarks/run.py --rounds 9` on macOS or Linux to measure seven local workloads in fresh and warmed processes. The [benchmark guide](benchmarks/README.md) defines each operation, how to reproduce the measurements and what peak memory includes. The [published results](https://shanraq.com/rust#benchmarks) separate in-memory postings, synchronous writes and recovery.
 
+### Durable RTGS group commit
+
+The [recovery adapter](crates/shanraq-recovery/README.md#group-commit) accepts independent commands in groups of up to 128. Its single writer shares the two data syncs and the commit log sync. Each instruction keeps its own result. A failed call may leave a committed prefix. Reconcile against the witness before retrying.
+
+Use `python3 benchmarks/run.py --groups --rounds 5` to compare ready bursts of 1, 8, 32 and 128 synthetic payments. Latency includes waiting for the full group acknowledgement. See [results and limits](https://shanraq.com/rust#group-commit).
+
 ## High availability and disaster recovery drill
 
 The optional [shanraq-recovery](crates/shanraq-recovery) adapter mirrors local RTGS commands and maintains a separate commit log. It recovers queues, holds, retry identities and the cutoff. Run the drill with a fresh private directory.

@@ -1,10 +1,13 @@
 //! Synchronously mirrored local RTGS commands for synthetic business days.
 //! One stable witness per book. No network consensus or automatic election.
 mod command;
+mod group;
 mod storage;
+pub use group::{MAX_GROUP, Submission};
 pub use storage::Files;
 
-use command::{Command, Outcome, Record};
+use command::Record;
+pub use command::{Command, Outcome};
 use sha2::{Digest, Sha256};
 use shanraq_core::{Id, Money};
 use shanraq_ledger::Transfer;
@@ -17,6 +20,7 @@ pub enum Error {
     Io(io::Error),
     InvalidId,
     InvalidData,
+    InvalidGroupSize,
     CheckpointMismatch,
     Uncertain(io::Error),
     RecoveryRequired,
@@ -28,6 +32,7 @@ impl fmt::Display for Error {
             Self::Business(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
             Self::InvalidId => f.write_str("invalid book, payment or account ID"),
+            Self::InvalidGroupSize => write!(f, "expected 1 to {MAX_GROUP} commands"),
             Self::InvalidData => f.write_str("damaged, mismatched or incomplete RTGS history"),
             Self::CheckpointMismatch => f.write_str("history does not match trusted checkpoint"),
             Self::Uncertain(e) => write!(f, "unknown commit outcome, reopen before retry: {e}"),
@@ -125,28 +130,18 @@ impl MirroredDay {
         Ok(self.head)
     }
 
+    // Keep the direct path allocation-free for the commit buffers.
     fn execute(&mut self, command: Command<'_>) -> Result<Outcome, Error> {
         self.day()?;
-        // Disable reads as well as writes on panic, failed reconciliation or
-        // ambiguous I/O. Never expose speculative state to the caller.
         self.disabled = true;
-        let applied = command.apply(&mut self.day);
-        if matches!(
-            applied,
-            Err(Error::Business(shanraq_rtgs::Error::Reconciliation))
-        ) {
-            return Err(Error::RecoveryRequired);
+        let mut next = self.head;
+        let mut record = None;
+        let result = self.stage(command, &mut next, |bytes, _| record = Some(bytes))?;
+        if let Some(bytes) = record {
+            self.publish(&bytes, &next.digest, next)?;
         }
         self.disabled = false;
-        let (result, record) = applied?;
-        if let Some(bytes) = record {
-            self.disabled = true;
-            let next = self.head.next(&bytes);
-            self.commit(&bytes, next).map_err(Error::Uncertain)?;
-            self.head = next;
-            self.disabled = false;
-        }
-        Ok(result)
+        result
     }
 
     fn payment(&mut self, command: Command<'_>) -> Result<Status, Error> {

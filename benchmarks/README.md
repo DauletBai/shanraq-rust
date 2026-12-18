@@ -27,3 +27,19 @@ Throughput divides the timed operation count by monotonic elapsed time. Each lat
 Each JSON case retains every round, including elapsed time, first call, nearest-rank p50/p95/p99, maximum latency and peak process RSS in bytes from wait4. RSS includes harness, warm-up, history, samples and verification. It is not allocation per transfer. Summary rates and latency percentiles are medians of round values. A combined report concatenates rounds by case before computing medians, averaging the middle pair for an even count. Never average the two series medians. Min and max cover all individual round rates. With only 128 samples, p99 is the second slowest call in the round. Report outliers separately for operational decisions.
 
 These measurements exclude HTTP, authentication, message parsing, external databases, cross-host replication and real payment networks. Operations have different semantics. Only compare runs with equivalent work and durability, keeping the source fingerprint and all rounds. No third-party engine runs in this suite.
+
+## Durable RTGS group size
+
+Run the following from the workspace root. Each full series rotates eight cases across five rounds.
+
+```sh
+python3 benchmarks/run.py --groups --smoke
+python3 benchmarks/run.py --groups --rounds 5 > group-first.json
+python3 benchmarks/run.py --groups --rounds 5 > group-repeat.json
+```
+
+Each round times 512 distinct funded payments at a fixed cap of 1, 8, 32 or 128. Warm rounds first issue 128 extra payments. The driver fills a bounded channel with one burst, runs the same single writer with zero extra collection wait, then consumes every reply before starting the next burst. The cap of 1 is the control. The smoke test uses tiny partial bursts to check the path only.
+
+Each receipt latency starts before constructing its instruction and ends when the driver checks the reply. It includes queue, sync and reply costs. The request rate counts payments, never groups. File creation and final verification are outside timing. After reopening both copies against the checkpoint, the worker reconciles balances and resubmits every ID to verify stable sequences and an unchanged checkpoint.
+
+At 128 payments per burst there are only four independent sync cycles per timed round. Their latencies are highly correlated. Treat percentiles as descriptions of these bursts. Sparse arrivals, sustained traffic, independent concurrent clients, cross-host replication and hardware power failure require separate experiments.

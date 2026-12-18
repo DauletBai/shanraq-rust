@@ -87,17 +87,77 @@ impl Round {
             samples.push(t.elapsed().as_nanos());
         }
         let elapsed = start.elapsed().as_nanos();
-        let first = samples[0];
-        samples.sort_unstable();
-        Ok(vec![
-            elapsed,
-            first,
-            rank(&samples, 50),
-            rank(&samples, 95),
-            rank(&samples, 99),
-            *samples.last().unwrap(),
-        ])
+        Ok(statistics(samples, elapsed))
     }
+}
+
+fn statistics(mut samples: Vec<u128>, elapsed: u128) -> Vec<u128> {
+    let first = samples[0];
+    samples.sort_unstable();
+    vec![
+        elapsed,
+        first,
+        rank(&samples, 50),
+        rank(&samples, 95),
+        rank(&samples, 99),
+        *samples.last().unwrap(),
+    ]
+}
+
+// Keep the payment count, file format, acknowledgement and verification
+// identical at all caps. Include the full wait for a receipt, not sync time / cap.
+fn group_round(files: Files<'_>, r: &Round, cap: usize) -> Result<Vec<u128>> {
+    use shanraq_recovery::{Command, Outcome, Submission};
+    use std::{sync::mpsc::sync_channel, time::Duration};
+    let n = r.warmup + r.count;
+    let book = Book { limit: n, ..BOOK };
+    let mut d = book.create(files)?;
+    let (sender, receiver) = sync_channel(cap);
+    let mut samples = Vec::with_capacity(r.count);
+    let mut pending = Vec::with_capacity(cap);
+    let mut burst = |start: usize, end: usize, record: bool| -> Result<()> {
+        for first in (start..end).step_by(cap) {
+            for i in first..end.min(first + cap) {
+                let t = Instant::now();
+                let (msg, reply) =
+                    Submission::new(Command::Submit(transfer(i, "A", "B", 1), Priority::Normal));
+                sender.send(msg)?;
+                pending.push((i, t, reply));
+            }
+            assert_eq!(
+                d.commit_next(&receiver, cap, Duration::ZERO)?,
+                pending.len()
+            );
+            for (i, t, reply) in pending.drain(..) {
+                let Outcome::Payment(status) = reply.try_recv()?? else {
+                    return Err("missing payment".into());
+                };
+                assert_eq!(status, Status::Settled { sequence: i + 1 });
+                if record {
+                    samples.push(t.elapsed().as_nanos());
+                }
+            }
+        }
+        Ok(())
+    };
+    burst(0, r.warmup, false)?;
+    let start = Instant::now();
+    burst(r.warmup, n, true)?;
+    let elapsed = start.elapsed().as_nanos();
+    assert_eq!(samples.len(), r.count);
+    let mark = d.checkpoint()?;
+    assert_eq!(mark.commands, n as u64);
+    drop(d);
+    let mut d = book.open(files, mark)?;
+    check_day(d.day()?, n, 1_000_000 - n as u64, n as u64)?;
+    for i in 0..n {
+        assert_eq!(
+            d.submit(transfer(i, "A", "B", 1), Priority::Normal)?,
+            Status::Settled { sequence: i + 1 }
+        );
+    }
+    assert_eq!(d.checkpoint()?, mark);
+    Ok(statistics(samples, elapsed))
 }
 
 fn main() -> Result<()> {
@@ -190,6 +250,9 @@ fn main() -> Result<()> {
             })?;
             check_day(&d, 1, 999999, 1)?;
             stats
+        }
+        "group-1" | "group-8" | "group-32" | "group-128" => {
+            group_round(files, &r, mode[6..].parse()?)?
         }
         "mirror" => {
             let book = Book { limit: n, ..BOOK };

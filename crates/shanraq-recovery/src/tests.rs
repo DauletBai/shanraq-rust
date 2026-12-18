@@ -334,3 +334,235 @@ fn backup_does_not_disturb_writer_or_replay_after_capacity() {
     assert_eq!(d.checkpoint().unwrap().commands, 3);
     assert_eq!(d.day().unwrap().balance("B").unwrap().booked, kzt(u64::MAX));
 }
+
+#[test]
+fn mixed_group_matches_serial_book_byte_for_byte() {
+    let t = Temp::new("mixed");
+    let paths = t.paths("orig");
+    let f = files(&paths);
+    let mut d = BOOK.create(f).unwrap();
+    let mark = d.checkpoint().unwrap();
+    assert!(matches!(
+        d.commit_group(vec![]),
+        Err(Error::InvalidGroupSize)
+    ));
+    assert!(matches!(
+        d.commit_group((0..=MAX_GROUP).map(|_| Command::Close).collect()),
+        Err(Error::InvalidGroupSize)
+    ));
+    assert_eq!(mark, d.checkpoint().unwrap());
+    let commands = || {
+        vec![
+            Command::Reserve(tx("h", "A", "C", 50)),
+            Command::Submit(tx("q", "A", "B", 75), Normal),
+            Command::Submit(tx("q", "A", "B", 75), Normal),
+            Command::Submit(tx("q", "A", "B", 76), Normal),
+            Command::Cancel("h"),
+            Command::Confirm(""),
+            Command::Submit(tx("q", "A", "B", 75), Normal),
+            Command::Close,
+            Command::Submit(tx("late", "A", "B", 1), Normal),
+            Command::Close,
+        ]
+    };
+    let results = d.commit_group(commands()).unwrap();
+    assert_eq!(results.len(), 10);
+    assert!(matches!(results[1], Ok(Outcome::Payment(Queued))));
+    assert!(matches!(results[3], Err(Error::Business(_))));
+    assert!(matches!(results[5], Err(Error::InvalidId)));
+    assert!(matches!(
+        results[6],
+        Ok(Outcome::Payment(Settled { sequence: 1 }))
+    ));
+    assert!(matches!(
+        results[8],
+        Err(Error::Business(shanraq_rtgs::Error::DayClosed))
+    ));
+    let head = d.checkpoint().unwrap();
+    assert_eq!(head.commands, 4);
+    drop(d);
+    let mut d = BOOK.open(f, mark).unwrap();
+    assert_eq!(d.checkpoint().unwrap(), head);
+    assert_eq!(d.close().unwrap().settled, 1);
+    let serial = Temp::new("serial");
+    let copies = serial.paths("serial");
+    let mut control = BOOK.create(files(&copies)).unwrap();
+    for (cmd, res) in commands().into_iter().zip(results) {
+        assert_eq!(format!("{:?}", control.execute(cmd)), format!("{res:?}"));
+    }
+    assert_eq!(control.checkpoint().unwrap(), head);
+    for (p, q) in paths.iter().zip(copies) {
+        assert_eq!(fs::read(p).unwrap(), fs::read(q).unwrap());
+    }
+}
+
+#[test]
+fn bounded_writer_routes_receipts_and_suppresses_uncertain_replies() {
+    use std::{sync::mpsc, time::Duration};
+    let t = Temp::new("chan");
+    let paths = t.paths("o");
+    let f = files(&paths);
+    let mut d = BOOK.create(f).unwrap();
+    let (send, recv) = mpsc::sync_channel(3);
+    let put = |id| {
+        let (msg, reply) = Submission::new(Command::Submit(tx(id, "A", "B", 1), Normal));
+        send.send(msg).unwrap();
+        reply
+    };
+    drop(put("a"));
+    let b = put("b");
+    let c = put("c");
+    assert!(d.commit_next(&recv, 0, Duration::ZERO).is_err());
+    assert_eq!(d.commit_next(&recv, 2, Duration::ZERO).unwrap(), 2);
+    assert!(matches!(
+        b.try_recv(),
+        Ok(Ok(Outcome::Payment(Settled { sequence: 2 })))
+    ));
+    assert!(matches!(c.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(
+        d.commit_next(&recv, 128, Duration::from_millis(1)).unwrap(),
+        1
+    );
+    assert!(matches!(
+        c.try_recv(),
+        Ok(Ok(Outcome::Payment(Settled { sequence: 3 })))
+    ));
+    let mark = d.checkpoint().unwrap();
+    let retry = put("a");
+    let x = put("x");
+    let y = put("y");
+    drop(send);
+    d.witness = File::open(f.witness).unwrap();
+    assert!(matches!(
+        d.commit_next(&recv, 8, Duration::ZERO),
+        Err(Error::Uncertain(_))
+    ));
+    for reply in [retry, x, y] {
+        assert!(matches!(
+            reply.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    assert!(d.day().is_err());
+    assert!(d.commit_group(vec![Command::Close]).is_err());
+    drop(d);
+    let mut d = BOOK
+        .failover(files(&t.paths("new")), f.standby, mark)
+        .unwrap();
+    assert_eq!(d.checkpoint().unwrap(), mark);
+    assert_eq!(d.commit_next(&recv, 1, Duration::ZERO).unwrap(), 0);
+}
+
+#[test]
+fn group_crashes_preserve_acknowledged_work_and_safe_retries() {
+    const ROOT: &str = "SHANRAQ_GROUP_TEST_ROOT";
+    if let Some(root) = env::var_os(ROOT) {
+        let t = std::mem::ManuallyDrop::new(Temp(root.into()));
+        let mut d = BOOK
+            .open(files(&t.paths("o")), BOOK.initial().unwrap().1)
+            .unwrap();
+        d.commit_group(vec![
+            Command::Submit(tx("a", "A", "B", 5), Normal),
+            Command::Reserve(tx("b", "A", "C", 10)),
+            Command::Confirm("b"),
+        ])
+        .unwrap();
+        panic!("missed exit point");
+    }
+    for (i, point) in [
+        "before-primary",
+        "after-primary",
+        "after-standby",
+        "before-witness-sync",
+        "after-witness-sync",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let t = Temp::new(point);
+        let paths = t.paths("o");
+        let f = files(&paths);
+        let mut d = BOOK.create(f).unwrap();
+        d.submit(tx("ack", "A", "B", 15), Normal).unwrap();
+        let mark = d.checkpoint().unwrap();
+        drop(d);
+        let status = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::group_crashes_preserve_acknowledged_work_and_safe_retries",
+            ])
+            .env(ROOT, &t.0)
+            .env("SHANRAQ_GROUP_TEST_EXIT", point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(19));
+        let mut d = BOOK
+            .failover(files(&t.paths("fresh")), f.standby, mark)
+            .unwrap();
+        let commands = d.checkpoint().unwrap().commands;
+        if i < 3 {
+            assert_eq!(commands, 1)
+        } else if i == 4 {
+            assert_eq!(commands, 4)
+        }
+        assert_eq!(
+            d.submit(tx("ack", "A", "B", 15), Normal).unwrap(),
+            Settled { sequence: 1 }
+        );
+        assert_eq!(
+            d.submit(tx("a", "A", "B", 5), Normal).unwrap(),
+            Settled { sequence: 2 }
+        );
+        d.reserve(tx("b", "A", "C", 10)).unwrap();
+        assert_eq!(d.confirm("b").unwrap(), Settled { sequence: 3 });
+        assert_eq!(d.day().unwrap().balance("A").unwrap().booked, usd(70));
+        assert_eq!(d.checkpoint().unwrap().commands, 4);
+    }
+}
+
+#[test]
+fn bounded_speculative_suffix_only_recovers_witnessed_prefix() {
+    let t = Temp::new("prefix");
+    let paths = t.paths("o");
+    let f = files(&paths);
+    let book = Book {
+        limit: MAX_GROUP + 1,
+        ..BOOK
+    };
+    let mut d = book.create(f).unwrap();
+    let mark = d.checkpoint().unwrap();
+    d.commit_group(
+        (0..MAX_GROUP)
+            .map(|i| Command::Submit(tx(&format!("q{i}"), "A", "B", 1), Normal))
+            .collect(),
+    )
+    .unwrap();
+    drop(d);
+    let digests = fs::read(f.witness).unwrap();
+    fs::write(f.witness, &digests[..32 * 4]).unwrap();
+    assert!(book.open(f, mark).is_err());
+    let mut d = book
+        .failover(files(&t.paths("fresh")), f.primary, mark)
+        .unwrap();
+    assert_eq!(d.checkpoint().unwrap().commands, 3);
+    assert_eq!(
+        d.submit(tx("q2", "A", "B", 1), Normal).unwrap(),
+        Settled { sequence: 3 }
+    );
+    assert_eq!(
+        d.submit(tx("q3", "A", "B", 1), Normal).unwrap(),
+        Settled { sequence: 4 }
+    );
+    drop(d);
+    fs::write(f.witness, &digests[..32]).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(f.primary)
+        .unwrap()
+        .write_all(&[0])
+        .unwrap();
+    assert!(
+        book.failover(files(&t.paths("extra")), f.primary, mark)
+            .is_err()
+    );
+}
