@@ -52,7 +52,7 @@ The allocation test in `shanraq-http` uses a test-only allocator on the calling 
 
 ## Persistent connections
 
-Run from this directory with the toolchain above. Use the same host and keep other workloads idle. On macOS append `--require-ac` to both timed commands. The sessions suite always includes both Shanraq transports and the other four adapters.
+Run from this directory with the toolchain above. Use the same host and keep other workloads idle. On macOS append `--require-ac` to both timed commands. For the [XXXIX study](../results/xxxix/README.md), add `--burst` to all three runner commands. For matching battery runs with Low Power Mode off, omit `--require-ac` and pass `--local` to compare.py. The sessions suite always includes both Shanraq transports and the other four adapters.
 
 ```sh
 python3 run.py --sessions --smoke > smoke.json
@@ -61,13 +61,14 @@ python3 run.py --sessions --reverse > sessions-b.json
 python3 compare.py sessions-a.json sessions-b.json > sessions.md
 ```
 
-Each client sends one request at a time on its own TCP connection. A fresh process starts each case. The cold case times the initial connection. In the warm case, the same sockets carry 64 untimed requests across the clients before a barrier starts timing. A lost connection fails the case. The client counts socket opens and checks every response including warmup. Only the transport integration tests send pipelined requests.
+Each client sends one request at a time on its own TCP connection. A fresh process starts each case. The cold case times the initial connection. In the warm case, the same sockets carry 64 untimed requests (128 at 128 clients) across the clients before a barrier starts timing. A lost connection fails the case. The client counts socket opens and checks every response including warmup. Only the transport integration tests send pipelined requests.
 
 | Clients | Connection modes | JSON requests | Synthetic transfers |
 |---:|---|---:|---:|
 | 1 | Keep | 1,024 | 128 |
 | 16 | Keep and close | 512 | 128 |
 | 64 | Keep | 4,096 | 256 |
+| 128 (with `--burst`) | Keep | 4,096 | 896 |
 
 At 16 clients, compare Keep with Close under the same client, payloads, 64-socket server limit and fixed-length response reader. Close opens a new TCP connection per request. Both modes include connection setup when needed and stop at the last response byte. Historical single-use reports timed through EOF and have a different workload. Do not merge the two suites. The 64-client load changes the total request count. Use comparisons within each row of the workload table.
 

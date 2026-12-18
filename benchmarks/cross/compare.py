@@ -17,9 +17,11 @@ def check(condition, message):
 
 def groups(report):
     if report["suite"] == "cross-http-sessions":
+        lanes = [(1, "keep"), (16, "keep"), (16, "close"), (64, "keep")]
+        if report.get("burst"):
+            lanes.append((128, "keep"))
         return [(profile, clients, warm, mode) for profile in ("json", "payment")
-                for clients, mode in ((1,"keep"), (16,"keep"), (16,"close"), (64,"keep"))
-                for warm in (0, 64)]
+                for clients, mode in lanes for warm in (0, max(64, clients))]
     return GROUPS
 
 
@@ -47,7 +49,7 @@ def verify(report, local=False):
         check(group in expected and name in NAMES and key not in rows, f"Unexpected case {key}")
         count = 512 if group[0] == "json" else 128
         if sessions:
-            count = {1: 1024, 16: 512, 64: 4096}[group[1]] if group[0] == "json" else (256 if group[1] == 64 else 128)
+            count = {1: 1024, 16: 512, 64: 4096, 128: 4096}[group[1]] if group[0] == "json" else {1: 128, 16: 128, 64: 256, 128: 896}[group[1]]
         check(case["count"] == count and len(case["runs"]) == 6, f"Wrong load {key}")
         for index, run in enumerate(case["runs"]):
             check(run["errors"] == 0 and run["position"] == (order.index(name)-index) % 6,
@@ -70,17 +72,18 @@ def verify(report, local=False):
 
 def compare(first, second, local=False):
     a, b = verify(first, local), verify(second, local)
+    check(a.keys() == b.keys(), "Different workloads")
     if first["system"].startswith("macOS"):
         check(first["power"][0] == second["power"][0], "Mismatched power sources")
     for field in ("suite", "source_sha256", "versions", "rustc", "system", "cpu", "transport", "storage", "latency"):
         check(first[field] == second[field], f"Different {field}")
     check(first["adapters"] == second["adapters"][::-1], "Expected mirrored order")
     print("# Shanraq Rust · Native HTTP comparison\n")
-    print(first["cpu"], "·", first["system"], "·", first["rustc"], "\n")
+    print(first["cpu"], "·", first["system"], "·", first["rustc"], end="\n\n")
     if first["suite"] == "cross-http-sessions":
-        print("Local measurements ·" if local else "Power ·", first["power"][0], "\n")
-    print("Source SHA-256", first["source_sha256"], "\n")
-    print("Series started (UTC)", first["started_utc"], "and", second["started_utc"], "\n")
+        print("Local measurements ·" if local else "Power ·", first["power"][0], end="\n\n")
+    print("Source SHA-256", first["source_sha256"], end="\n\n")
+    print("Series started (UTC)", first["started_utc"], "and", second["started_utc"], end="\n\n")
     print(", ".join(f"{name} {version}" for name, version in sorted(first["versions"].items())))
     requests = sum(c["count"]*len(c["runs"]) for s in (first,second) for c in s["cases"])
     print(f"\n{len(a)*12:,} runs · {requests:,} timed requests · 0 errors. Each row includes all 12 rounds.")
@@ -91,7 +94,7 @@ def compare(first, second, local=False):
               "Only 16 clients have a matched close control.")
     else:
         print("One TCP connection per request. Timing includes EOF.")
-    print("One local HTTP worker per server. Cold starts without HTTP warmup. Warm uses 64 untimed requests. "
+    print("One local HTTP worker per server. Cold starts without HTTP warmup. Warm uses 64 untimed requests or 128 at 128 clients. "
           "All payment adapters use the same Shanraq backend and three local journals. "
           "Results apply only to this host and these routes.\n")
     if first["suite"] == "cross-http-sessions":
@@ -140,7 +143,8 @@ def compare(first, second, local=False):
                          f"{latency} | {start:.2f} | {rss:.2f} |"))
         for _, row in sorted(rows, reverse=True):
             print(row)
-        print()
+        if group != groups(first)[-1]:
+            print()
 
 
 if __name__ == "__main__":

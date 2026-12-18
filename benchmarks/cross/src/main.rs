@@ -147,7 +147,9 @@ async fn main() -> io::Result<()> {
     let kind = env::var("CROSS_ADAPTER").unwrap();
     let mode = env::var("CROSS_MODE").unwrap_or_default();
     let persistent = mode == "keep";
-    let limit = if matches!(mode.as_str(), "keep" | "close") {
+    let limit = if persistent && env::var("CROSS_BURST").as_deref() == Ok("128") {
+        shanraq_http::BURST_LIMIT
+    } else if matches!(mode.as_str(), "keep" | "close") {
         shanraq_http::SESSION_LIMIT
     } else {
         CONNECTIONS
@@ -158,10 +160,7 @@ async fn main() -> io::Result<()> {
     match env::var("CROSS_PROFILE").unwrap().as_str() {
         "payment" => assert!(
             SERVICE
-                .set(
-                    Sandbox::with_sessions(addr, limit == shanraq_http::SESSION_LIMIT)
-                        .map_err(io::Error::other)?
-                )
+                .set(Sandbox::with_connection_limit(addr, limit).map_err(io::Error::other)?)
                 .is_ok()
         ),
         "json" => {}

@@ -65,7 +65,8 @@ def sample(bins, name, case, probe=False):
     warm, count, clients = case['warmup'], case['count'], case['clients']
     with tempfile.TemporaryDirectory(prefix="cross-") as temp:
         api = Sandbox(bins, Path(temp))
-        api.env.update(CROSS_ADAPTER=name, CROSS_PROFILE=profile, CROSS_MODE=mode)
+        api.env.update(CROSS_ADAPTER=name, CROSS_PROFILE=profile, CROSS_MODE=mode,
+                       CROSS_BURST="128" if clients == 128 else "")
         try:
             startup = api.start("--create" if pay else None)
             if probe:
@@ -132,7 +133,10 @@ def main():
     parser.add_argument("--native", action="store_true", help="Include the experimental transport and rotate six positions")
     parser.add_argument("--reverse", action="store_true", help="Mirror the adapter rotation for a repeat series")
     parser.add_argument("--sessions", action="store_true", help="Compare persistent HTTP and fresh connections with all six adapters")
+    parser.add_argument("--burst", action="store_true", help="Include 128 persistent clients in the session suite")
     args = parser.parse_args()
+    if args.burst:
+        args.sessions = True
     if args.sessions:
         args.native = True
     adapters = ADAPTERS + (["native"] if args.native else [])
@@ -151,7 +155,7 @@ def main():
     if args.native:
         report.update(suite="cross-http-native", adapters=adapters)
     if args.sessions:
-        report.update(suite="cross-http-sessions",
+        report.update(suite="cross-http-sessions", burst=args.burst,
                       transport="loopback HTTP/1.1, one HTTP worker, serial requests per lane",
                       latency="send through fixed-length response, including connect when needed, nearest rank, ns in request ID order")
     locked = tomllib.loads((HERE / 'Cargo.lock').read_text())['package']
@@ -177,14 +181,16 @@ def main():
     report['preflight'] = True
     groups = []
     lanes = [("keep", 1), ("keep", 16), ("close", 16), ("keep", 64)] if args.sessions else [("", 1), ("", 16)]
+    if args.burst:
+        lanes.append(("keep", 128))
     for profile in ("json", "payment"):
         for mode, clients in lanes:
             count = 512 if profile == "json" else 128
             if args.sessions:
-                count = {1: 1024, 16: 512, 64: 4096}[clients] if profile == "json" else (256 if clients == 64 else 128)
+                count = {1: 1024, 16: 512, 64: 4096, 128: 4096}[clients] if profile == "json" else {1: 128, 16: 128, 64: 256, 128: 896}[clients]
             if args.smoke:
                 count = max(16, 2*clients) if args.sessions else 16
-            for warm in (0, 16 if args.smoke and not args.sessions else 64):
+            for warm in (0, 16 if args.smoke and not args.sessions else max(64, clients)):
                 group = [dict(profile=profile, clients=clients, warmup=warm, count=count,
                               adapter=name, runs=[]) for name in adapters]
                 if mode:

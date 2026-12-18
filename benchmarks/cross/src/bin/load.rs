@@ -77,7 +77,7 @@ fn main() {
     let first = if sessions { 0 } else { offset };
     let total = offset.checked_add(count).unwrap();
     assert!(
-        (1..=if sustained { 128 } else { 64 }).contains(&clients)
+        (1..=if keep { 128 } else { 64 }).contains(&clients)
             && clients <= count
             && total <= if payment { payment_limit } else { 8192 }
     );
