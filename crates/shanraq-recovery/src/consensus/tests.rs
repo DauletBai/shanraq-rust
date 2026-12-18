@@ -632,3 +632,163 @@ fn batch_repair_rotates_majority_and_fences_old_leader() {
     ));
     assert_eq!(leader.decided(), 4);
 }
+
+struct Window {
+    net: Cluster,
+    masks: Vec<u8>,
+    sent: usize,
+    drained: usize,
+    peak: usize,
+}
+impl Window {
+    fn new(name: &str, masks: Vec<u8>) -> Self {
+        Self {
+            net: Cluster::new(name),
+            masks,
+            sent: 0,
+            drained: 0,
+            peak: 0,
+        }
+    }
+}
+impl Transport for Window {
+    fn exchange(&mut self, id: u8, r: &Request) -> Option<Reply> {
+        self.net.exchange(id, r)
+    }
+}
+impl PipelineTransport for Window {
+    type Ticket = (usize, Replies);
+    fn enqueue(&mut self, frames: Frames, payload: &[u8]) -> Self::Ticket {
+        let i = self.sent;
+        self.sent += 1;
+        self.peak = self.peak.max(self.sent - self.drained);
+        self.net.replies = self.masks.get(i).copied().unwrap_or(7);
+        let replies = if payload.is_empty() {
+            self.net.broadcast(frames)
+        } else {
+            self.net.broadcast_batch(frames, payload)
+        };
+        self.net.replies = 7;
+        (i, replies)
+    }
+    fn finish(&mut self, (i, replies): Self::Ticket) -> Replies {
+        assert_eq!(i, self.drained);
+        self.drained += 1;
+        replies
+    }
+}
+
+#[test]
+fn pipeline_orders_business_results_and_bounds_outstanding_rounds() {
+    let mut net = Window::new("window", vec![]);
+    let mut control = Cluster::new("window-control");
+    let mut a = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    let mut b = Coordinator::campaign(BOOK, 4, &mut control).unwrap();
+    let commands = [
+        pay("a", 15),
+        pay("b", 95),
+        pay("a", 15),
+        pay("a", 1),
+        pay("c", 3),
+        pay("d", 5),
+        pay("e", 1),
+        pay("f", 2),
+        Command::Close,
+    ];
+    let mut policy = Pipeline::fixed(2).unwrap();
+    let got = a.submit_ready(&mut net, &mut policy, &commands).unwrap();
+    let expected = b.submit_batch(&mut control, &commands).unwrap();
+    assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+    assert_eq!((net.sent, net.drained, net.peak), (5, 5, 4));
+    assert_eq!(a.decided(), 9);
+    for (x, y) in net.net.nodes.iter().zip(&control.nodes) {
+        assert_eq!(x.head, y.head);
+    }
+}
+
+#[test]
+fn pipeline_drains_after_mid_window_loss_and_recovers_inflight_suffix() {
+    let mut net = Window::new("window-loss", vec![7, 1]);
+    let now = Instant::now();
+    let mut election = Election::new(BOOK, 0, Duration::from_secs(1), now).unwrap();
+    assert!(
+        election
+            .tick(now + Duration::from_secs(2), &mut net)
+            .unwrap()
+    );
+    let mut policy = Pipeline::fixed(2).unwrap();
+    let commands: Vec<_> = (0..12).map(|i| pay(&format!("p{i}"), 1)).collect();
+    assert!(matches!(
+        election.submit_ready(&mut net, &mut policy, &commands),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert_eq!(election.ballot(), None);
+    assert_eq!((net.sent, net.drained), (5, 5));
+    net.net.restart();
+    let mut successor = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    assert_eq!(successor.decided(), 10);
+    let replay = successor
+        .submit_ready(&mut net, &mut policy, &commands)
+        .unwrap();
+    assert!(replay.iter().all(Result::is_ok));
+    assert_eq!(successor.day().journal().len(), 12);
+    assert_eq!(successor.day().balance("A").unwrap().booked, usd(88));
+}
+
+#[test]
+fn later_queued_response_cannot_restore_a_dropped_voter() {
+    let mut net = Window::new("window-fence", vec![3, 6]);
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    let mut policy = Pipeline::fixed(1).unwrap();
+    let cmds = [pay("one", 2), pay("two", 3), pay("three", 4)];
+    assert!(matches!(
+        leader.submit_ready(&mut net, &mut policy, &cmds),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert_eq!(leader.decided(), 1);
+    assert_eq!(leader.day().journal().len(), 1);
+    assert_eq!(net.drained, 3);
+    assert!(matches!(
+        leader.submit_ready(&mut net, &mut policy, &cmds),
+        Err(Fault::NoQuorum)
+    ));
+    assert_eq!(net.sent, 3);
+}
+
+#[test]
+fn adaptive_windows_validate_before_writing_and_follow_demand() {
+    assert!(Pipeline::fixed(0).is_err() && Pipeline::fixed(MAX_GROUP + 1).is_err());
+    let mut net = Window::new("window-demand", vec![]);
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    let mut policy = Pipeline::adaptive();
+    let mut commands: Vec<_> = (0..=MAX_GROUP).map(|_| pay("retry", 1)).collect();
+    for invalid in [&[][..], &commands[..]] {
+        assert!(leader.submit_ready(&mut net, &mut policy, invalid).is_err());
+    }
+    commands.pop();
+    commands[MAX_GROUP - 1] = pay("", 1);
+    assert!(
+        leader
+            .submit_ready(&mut net, &mut policy, &commands)
+            .is_err()
+    );
+    assert_eq!((net.sent, policy.width()), (0, 8));
+    commands[MAX_GROUP - 1] = pay("retry", 1);
+    for (ready, width, rounds) in [
+        (128, 16, 8),
+        (128, 32, 4),
+        (128, 64, 2),
+        (1, 8, 1),
+        (13, 16, 1),
+        (33, 32, 2),
+    ] {
+        let before = net.sent;
+        let results = leader
+            .submit_ready(&mut net, &mut policy, &commands[..ready])
+            .unwrap();
+        assert_eq!((policy.width(), net.sent - before), (width, rounds));
+        assert_eq!(results.len(), ready);
+        assert!(results.iter().all(Result::is_ok));
+    }
+    assert_eq!(leader.day().journal().len(), 1);
+}

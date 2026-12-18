@@ -1,12 +1,13 @@
 //! Single-writer, closed-loop replication benchmark. Launch with benchmarks/cluster.py.
 use super::*;
 use shanraq_recovery::consensus::{
-    BatchTransport, Coordinator, Frames, Replies, Reply, Request, Transport,
+    BatchTransport, Coordinator, Frames, Pipeline, PipelineTransport, Replies, Reply, Request,
+    Transport,
 };
 
 pub(super) const BOOK: Book<'static> = Book {
     id: "cluster-benchmark",
-    limit: 2048,
+    limit: 8192,
     ..super::BOOK
 };
 
@@ -27,6 +28,16 @@ impl<T> Links<T> {
             frames[id as usize] = None;
         }
         frames
+    }
+}
+impl<T: PipelineTransport> PipelineTransport for Links<T> {
+    type Ticket = T::Ticket;
+    fn enqueue(&mut self, frames: Frames, payload: &[u8]) -> T::Ticket {
+        self.net.enqueue(self.filter(frames), payload)
+    }
+    fn finish(&mut self, ticket: T::Ticket) -> Replies {
+        let replies = self.net.finish(ticket);
+        self.track(replies)
     }
 }
 impl<T: BatchTransport> BatchTransport for Links<T> {
@@ -97,13 +108,69 @@ pub(super) fn run(net: Network, mode: &str, warmup: u64, count: u64) -> Result<(
         "parallel-1" => measure(net.with_reuse().into_parallel()?, warmup, count, 1),
         "parallel-8" => measure(net.with_reuse().into_parallel()?, warmup, count, 8),
         "parallel-32" => measure(net.with_reuse().into_parallel()?, warmup, count, 32),
+        "barrier-32" | "barrier-64" | "pipe-32" | "pipe-64" | "adaptive" | "mixed-32"
+        | "mixed-adaptive" => {
+            let mut policy = match mode {
+                "adaptive" | "mixed-adaptive" => Pipeline::adaptive(),
+                "pipe-64" | "barrier-64" => Pipeline::fixed(64)?,
+                _ => Pipeline::fixed(32)?,
+            };
+            let bursts: &[u64] = if mode.starts_with("mixed-") {
+                &[1, 15, 32, 80]
+            } else {
+                &[128]
+            };
+            run_windows(
+                net.with_reuse().into_parallel()?,
+                warmup,
+                count,
+                128,
+                |leader, links, mut first| {
+                    let mut rounds = 0;
+                    for &size in bursts {
+                        let group: Vec<_> = (first..first + size).map(instruction).collect();
+                        let outcomes = if mode.starts_with("barrier-") {
+                            let mut results = Vec::with_capacity(group.len());
+                            for batch in group.chunks(policy.width()) {
+                                results.extend(leader.submit_batch(links, batch)?);
+                            }
+                            results
+                        } else {
+                            leader.submit_ready(links, &mut policy, &group)?
+                        };
+                        rounds += group.len().div_ceil(policy.width());
+                        assert_eq!(outcomes.len(), group.len());
+                        for (i, receipt) in outcomes.into_iter().enumerate() {
+                            assert!(
+                                matches!(receipt?,Outcome::Payment(Status::Settled{sequence}) if sequence==first as usize+i)
+                            );
+                        }
+                        first += size;
+                    }
+                    Ok(rounds)
+                },
+            )
+        }
         _ => Err("unknown transport".into()),
     }
 }
 
 fn measure(net: impl BatchTransport, warmup: u64, count: u64, width: u64) -> Result<()> {
+    run_windows(net, warmup, count, width, |leader, links, n| {
+        payments(leader, links, n, width)?;
+        Ok(1)
+    })
+}
+
+fn run_windows<T: BatchTransport>(
+    net: T,
+    warmup: u64,
+    count: u64,
+    width: u64,
+    mut run: impl FnMut(&mut Coordinator, &mut Links<T>, u64) -> Result<usize>,
+) -> Result<()> {
     assert_eq!(warmup % width + count % width, 0);
-    assert!(count > 0 && count <= 1024 && warmup <= 512);
+    assert!(count > 0 && count <= 4096 && warmup <= 512);
     let mut links = Links {
         net,
         isolated: None,
@@ -113,19 +180,20 @@ fn measure(net: impl BatchTransport, warmup: u64, count: u64, width: u64) -> Res
     let mut leader = Coordinator::campaign(BOOK, 4, &mut links)?;
     let campaign = begin.elapsed().as_nanos();
     for n in (1..=warmup).step_by(width as usize) {
-        payments(&mut leader, &mut links, n, width)?;
+        run(&mut leader, &mut links, n)?;
     }
     links.replies = [0; 3];
-    let mut samples = Vec::with_capacity(count as usize);
+    let mut samples = Vec::with_capacity((count / width) as usize);
+    let mut rounds = 0;
     let begin = Instant::now();
     let total = warmup + count;
     for n in (warmup + 1..=total).step_by(width as usize) {
         let start = Instant::now();
-        payments(&mut leader, &mut links, n, width)?;
+        rounds += run(&mut leader, &mut links, n)?;
         samples.push(start.elapsed().as_nanos());
     }
     let elapsed = begin.elapsed().as_nanos();
-    assert_eq!(links.replies, [(count / width) as usize; 3]);
+    assert_eq!(links.replies, [rounds; 3]);
 
     // Simulate link loss only after the measured workload. The target must
     // regain its vote before a different link can be removed.
@@ -147,6 +215,6 @@ fn measure(net: impl BatchTransport, warmup: u64, count: u64, width: u64) -> Res
     assert_eq!(day.journal().len(), last as usize);
     assert_eq!(report.accounts["A"].closing, usd(10000 - last));
     assert_eq!(report.accounts["B"].closing, usd(5000 + last));
-    println!("[{campaign},{elapsed},{repair},{samples:?}]");
+    println!("[{campaign},{elapsed},{repair},{samples:?},{rounds}]");
     Ok(())
 }

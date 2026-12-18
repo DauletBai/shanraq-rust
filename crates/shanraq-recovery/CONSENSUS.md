@@ -60,3 +60,21 @@ The drill checks missing credentials, an unlisted client signed by the same CA a
 * Single-host process crashes and simulated link failures do not establish power-loss survival or independent-site availability. No live funds or public service. Group commit and the local witness are separate experiments.
 
 Run `cargo test --locked --offline -p shanraq-recovery consensus` to exercise the protocol without network services.
+
+## Pipelined consensus
+
+Use a single writer. Pass 1 to 128 already available commands and retain the policy between calls.
+
+```rust
+use shanraq_recovery::consensus::Pipeline;
+
+let mut links = network.into_parallel()?;
+let mut policy = Pipeline::adaptive();
+let results = leader.submit_ready(&mut links, &mut policy, &commands)?;
+```
+
+Both Coordinator and Election expose this operation. The mTLS Parallel transport runs three ordered workers. Up to four rounds can be outstanding. A fast voter may work on the next slot while a slower voter completes an earlier write. Each lane processes one exchange at a time. An entire call is synchronous and returns only after all its rounds drain. The coordinator waits for all requested replies or failures for each round. It verifies the original frame, ballot and majority in slot order. A voter excluded by an earlier round stays excluded until explicit catch-up, even if its later replies arrived early.
+
+Every input must encode successfully before dispatch. Fixed policies use a cap of 1 through 128. Adaptive mode starts at 8. Each call rounds ready demand up to a power of two between 8 and 64, with growth limited to doubling the previous cap. A burst of 128 commands therefore uses caps of 16, 32 and then 64 on consecutive calls. A lone payment goes immediately and resets the cap to 8. This policy observes backlog only. It makes no latency guarantee.
+
+Each batch uses the existing vote format, ordered journal and durability barrier. A business rejection occupies one result slot. Batches and windows are not atomic. After a protocol failure the leader stops issuing work, discards outstanding replies and yields authority. Later slots may already be durable even if an earlier acknowledgement was lost. Recover under a higher ballot and reconcile the entire window by original ID before retrying. Custom PipelineTransport implementations must preserve voter order and isolate replies per ticket.

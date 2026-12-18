@@ -79,3 +79,17 @@ The five cases are sequential and parallel delivery of a single payment, paralle
 Each new process group runs 1,024 measured payments, after either zero or 32 untimed payments. Every measured group requires replies from all three voters. Count one sync per group per voter. Each payment retains its own journal position, sequence check and receipt. The same 16-command repair and rotating-majority drill runs outside the timed window. A single coordinator issues one group at a time. Its three network workers can overlap I/O to separate voters. All processes share one host and filesystem.
 
 Throughput counts payments per second. Each latency sample covers a whole ready group, including creation of commands and verification of all receipts. The driver does not measure time waiting for a group to fill. At width 32 there are only 32 timing samples per round, so nearest-rank p99 equals the slowest group of the round. Pool all ten round rates per case and report the median and full range. Take the median of round percentiles, retaining raw samples. Use the smoke run only for correctness checks.
+
+## Pipelined consensus
+
+Use the [three-voter prerequisites](#three-voter-replication) and the same power profile throughout.
+
+```sh
+python3 benchmarks/cluster.py --pipeline --smoke
+python3 benchmarks/cluster.py --pipeline --rounds 5 > pipeline-1.json
+python3 benchmarks/cluster.py --pipeline --rounds 5 > pipeline-2.json
+```
+
+Each timed round contains 4,096 synthetic payments in 32 windows of 128. Cold begins immediately after election. Warm adds two untimed windows. All cases use three parallel mTLS lanes, reusable connections, identical journals and receipt checks. Compare the original submit_batch barrier with submit_ready at the same cap (32 or 64) to isolate pipelining. The adaptive case changes the cap with ready demand. In mixed cases the writer receives successive bursts of 1, 15, 32 and 80 commands per window. Compare those two rows only with each other. The fixed mixed policy takes six exchanges per voter per window and adaptive takes five.
+
+Throughput counts payments. Latency includes command construction through verification of all receipts in a window, excluding arrival times. Compute nearest-rank p95 and p99 within each round (p99 is the maximum of 32 windows). Report medians of rates and percentiles across all ten rounds with full rate ranges. Preserve every sample and the exchange counts. The driver checks every voter acknowledgement, the journal chains, balances, a 16-command link gap and a rotating-majority retry. Only the measured windows count toward throughput. This single-machine test does not predict multi-host performance.

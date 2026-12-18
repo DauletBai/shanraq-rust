@@ -137,6 +137,10 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
+## Pipelined consensus and adaptive batching
+
+Use [submit_ready](crates/shanraq-recovery/CONSENSUS.md#pipelined-consensus) to overlap up to four ordered rounds across three voters. A reusable policy adapts the batch cap to ready demand. Fixed caps remain available for repeatable comparisons. The [pipeline benchmark](benchmarks/README.md#pipelined-consensus) measures steady and mixed bursts separately.
+
 ## Parallel replication and ready batches
 
 The mTLS adapter can send a round to three voters concurrently. With a ready queue, `submit_batch` shares one disk sync per voter across up to 128 commands. Each command keeps its own outcome. Review the [recovery contract](crates/shanraq-recovery/CONSENSUS.md#parallel-replication-and-ready-batches) before retrying interrupted writes. Run `python3 benchmarks/cluster.py --parallel --smoke` for a quick local check. The [benchmark guide](benchmarks/README.md#parallel-replication) separates parallel delivery from grouping.

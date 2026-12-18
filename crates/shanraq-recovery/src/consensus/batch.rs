@@ -10,7 +10,7 @@ pub trait BatchTransport: Transport {
     fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies;
 }
 
-fn descriptor(payload: &[u8]) -> Record {
+pub(super) fn descriptor(payload: &[u8]) -> Record {
     let mut body = EMPTY;
     body[..8].copy_from_slice(&((payload.len() / command::SIZE) as u64).to_be_bytes());
     body[8..40].copy_from_slice(&Sha256::digest(payload));

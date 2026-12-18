@@ -5,12 +5,12 @@ use std::thread::{Builder, JoinHandle};
 
 struct Job {
     header: Request,
+    reply: SyncSender<(usize, Option<Reply>)>,
     payload: Arc<[u8]>,
 }
 
 struct Lane {
     send: Option<SyncSender<Job>>,
-    responses: Receiver<Option<Reply>>,
     thread: Option<JoinHandle<()>>,
 }
 impl Drop for Lane {
@@ -24,21 +24,18 @@ impl Drop for Lane {
 
 impl Lane {
     fn start(id: usize, mut net: Network) -> io::Result<Self> {
-        let (send, jobs) = sync_channel::<Job>(1);
-        let (results, responses) = sync_channel(1);
+        let (send, jobs) = sync_channel::<Job>(PIPELINE_DEPTH);
+
         let worker = Builder::new()
             .name(format!("rtgs-voter-{id}"))
             .spawn(move || {
                 while let Ok(job) = jobs.recv() {
                     let response = net.call(id, &job.header, &job.payload).ok();
-                    if results.send(response).is_err() {
-                        break;
-                    }
+                    let _ = job.reply.send((id, response));
                 }
             })?;
         Ok(Self {
             send: Some(send),
-            responses,
             thread: Some(worker),
         })
     }
@@ -73,27 +70,40 @@ impl Network {
 
 impl Parallel {
     fn dispatch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
-        if payload.len() > MAX_GROUP * command::SIZE {
-            return [None; 3];
-        }
-        let payload: Arc<[u8]> = payload.into();
-        let mut pending = [false; 3];
-        for (id, frame) in frames.into_iter().enumerate() {
-            if let Some(header) = frame {
-                let job = Job {
-                    header,
-                    payload: payload.clone(),
-                };
-                pending[id] = self.lanes[id].send.as_ref().unwrap().send(job).is_ok();
+        let ticket = self.enqueue(frames, payload);
+        self.finish(ticket)
+    }
+}
+
+impl PipelineTransport for Parallel {
+    type Ticket = Receiver<(usize, Option<Reply>)>;
+
+    fn enqueue(&mut self, frames: Frames, payload: &[u8]) -> Self::Ticket {
+        // One mailbox per round. Each worker sends once, so no worker can
+        // block on a later round while the caller retires an earlier one.
+        let (reply, ticket) = sync_channel(3);
+        if payload.len() <= MAX_GROUP * command::SIZE {
+            let payload: Arc<[u8]> = payload.into();
+            for (id, frame) in frames.into_iter().enumerate() {
+                if let Some(header) = frame {
+                    let job = Job {
+                        header,
+                        payload: payload.clone(),
+                        reply: reply.clone(),
+                    };
+                    let _ = self.lanes[id].send.as_ref().unwrap().send(job);
+                }
             }
         }
-        std::array::from_fn(|id| {
-            if pending[id] {
-                self.lanes[id].responses.recv().ok().flatten()
-            } else {
-                None
-            }
-        })
+        ticket
+    }
+
+    fn finish(&mut self, ticket: Self::Ticket) -> Replies {
+        let mut replies = [None; 3];
+        for (id, reply) in ticket {
+            replies[id] = reply;
+        }
+        replies
     }
 }
 
@@ -123,8 +133,8 @@ mod tests {
         let (release, mut gates): (Vec<_>, Vec<_>) = (0..3).map(|_| sync_channel::<()>(0)).unzip();
         let mut transport = Parallel {
             lanes: std::array::from_fn(|id| {
-                let (send, jobs) = sync_channel::<Job>(1);
-                let (done, responses) = sync_channel(1);
+                let (send, jobs) = sync_channel::<Job>(PIPELINE_DEPTH);
+
                 let started = started.clone();
                 let gate = gates.remove(0);
                 let thread = std::thread::spawn(move || {
@@ -132,11 +142,12 @@ mod tests {
                     assert_eq!(job.header[1], id as u8);
                     started.send(id).unwrap();
                     gate.recv_timeout(Duration::from_secs(5)).unwrap();
-                    done.send(Some([id as u8; 40 + command::SIZE])).unwrap();
+                    job.reply
+                        .send((id, Some([id as u8; 40 + command::SIZE])))
+                        .unwrap();
                 });
                 Lane {
                     send: Some(send),
-                    responses,
                     thread: Some(thread),
                 }
             }),
@@ -157,5 +168,47 @@ mod tests {
         for (id, reply) in run.join().unwrap().iter().enumerate() {
             assert_eq!(reply.unwrap()[0], id as u8);
         }
+    }
+
+    #[test]
+    fn fast_lane_finishes_next_slot_before_slow_first_reply() {
+        let (release, gate) = sync_channel(1);
+        let mut slow = Some(gate);
+        let (advanced, signal) = sync_channel(1);
+        let mut links = Parallel {
+            lanes: std::array::from_fn(|id| {
+                let (send, jobs) = sync_channel::<Job>(PIPELINE_DEPTH);
+                let gate = if id == 2 { slow.take() } else { None };
+                let advanced = advanced.clone();
+                let thread = std::thread::spawn(move || {
+                    for slot in 0..2 {
+                        let job = jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!(job.header[0], slot);
+                        if slot == 0 && id == 2 {
+                            gate.as_ref()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap();
+                        }
+                        job.reply
+                            .send((id, Some([slot; 40 + command::SIZE])))
+                            .unwrap();
+                        if slot == 1 && id == 0 {
+                            advanced.send(()).unwrap();
+                        }
+                    }
+                });
+                Lane {
+                    send: Some(send),
+                    thread: Some(thread),
+                }
+            }),
+        };
+        let a = links.enqueue([Some([0; BODY + command::SIZE]); 3], &[]);
+        let b = links.enqueue([Some([1; BODY + command::SIZE]); 3], &[]);
+        signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(links.finish(a), [Some([0; 40 + command::SIZE]); 3]);
+        assert_eq!(links.finish(b), [Some([1; 40 + command::SIZE]); 3]);
     }
 }

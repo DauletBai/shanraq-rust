@@ -63,8 +63,15 @@ def measure(binary, case):
             addresses = list(map(line, voters))
             raw = subprocess.check_output([binary, "candidate", "0", *addresses, name,
                                            str(warmup), str(count)], cwd=tmp, timeout=120)
-            campaign, elapsed, repair, samples = json.loads(raw)
+            campaign, elapsed, repair, samples, exchanges = json.loads(raw)
             groups = count // case.get("width", 1)
+            expected = groups
+            if case.get("width") == 128:
+                expected *= {"barrier-32":4,"barrier-64":2,"pipe-32":4,"pipe-64":2,
+                             "adaptive":2,"mixed-32":6,"mixed-adaptive":5}[name]
+                if name == "adaptive" and warmup == 0:
+                    expected += 6 + (2 if groups > 1 else 0)
+            assert exchanges == expected
             assert len(samples) == groups and min(samples) > 0 and elapsed >= sum(samples)
             assert campaign > 0 and repair > 0
             # Prepare, payments, gap and (on 1 and 2) final payment + retry.
@@ -77,7 +84,7 @@ def measure(binary, case):
             for child in voters:
                 stop(child)
     ordered = sorted(samples)
-    return dict(campaign_ns=campaign, elapsed_ns=elapsed, repair_ns=repair,
+    return dict(exchanges_per_voter=exchanges, campaign_ns=campaign, elapsed_ns=elapsed, repair_ns=repair,
                 first_ns=samples[0], p95_ns=ordered[(groups*95-1)//100],
                 p99_ns=ordered[(groups*99-1)//100], samples_ns=samples,
                 ops_s=count * 1e9 / elapsed, errors=0)
@@ -89,7 +96,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--rounds", type=int, default=5, choices=range(3, 16, 2))
-    parser.add_argument("--parallel", action="store_true", help="compare serial and parallel replication with ready groups")
+    suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--pipeline", action="store_true", help="compare barriers, pipeline and adaptive batches")
+    suites.add_argument("--parallel", action="store_true", help="compare serial and parallel replication with ready groups")
     args = parser.parse_args()
     os.umask(0o077)
     digest = fingerprint()
@@ -104,6 +113,11 @@ def main():
         cases = [dict(name=name, width=width, mode=mode, warmup=0 if mode == "cold" else 32,
                       count=32 if args.smoke else 1024, runs=[])
                  for mode in ("cold", "warm") for name, width in profiles]
+    if args.pipeline:
+        names = ["barrier-32", "pipe-32", "barrier-64", "pipe-64", "adaptive", "mixed-32", "mixed-adaptive"]
+        cases = [dict(name=name, width=128, mode=mode, warmup=0 if mode == "cold" else 256,
+                      count=128 if args.smoke else 4096, runs=[])
+                 for mode in ("cold", "warm") for name in names]
     cpu = platform.machine()
     if sys.platform == "darwin":
         cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
@@ -119,6 +133,10 @@ def main():
     if args.parallel:
         report.update(suite="parallel", transport="loopback mTLS 1.3, reused up to 256 exchanges",
                       latency="one sample per ready group through final receipt, nearest rank per round")
+    if args.pipeline:
+        report.update(suite="pipeline", depth=4, bursts=[128], mixed_bursts=[1,15,32,80],
+                      transport="loopback mTLS 1.3, reused up to 256 exchanges",
+                      latency="one sample per 128 payments through final receipt, nearest rank per round")
     for i in range(rounds):
         for case in cases[::1 if i % 2 == 0 else -1]:
             case["runs"].append(measure(binary, case))

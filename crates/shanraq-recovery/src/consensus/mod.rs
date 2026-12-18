@@ -9,8 +9,10 @@ mod batch;
 use batch::BATCH;
 pub use batch::{BatchTransport, payload_len};
 mod election;
+mod pipeline;
 mod replication;
 pub use election::Election;
+pub use pipeline::{PIPELINE_DEPTH, Pipeline, PipelineTransport};
 #[cfg(feature = "mtls")]
 pub mod mtls;
 
@@ -328,7 +330,11 @@ impl Coordinator {
     }
 
     fn frames(&self, kind: u8, value: &Record) -> Frames {
-        let frame = self.frame(kind, self.next, value);
+        self.frames_at(kind, self.next, value)
+    }
+
+    fn frames_at(&self, kind: u8, slot: u64, value: &Record) -> Frames {
+        let frame = self.frame(kind, slot, value);
         std::array::from_fn(|id| {
             self.active[id].then(|| {
                 let mut req = frame;
@@ -341,6 +347,10 @@ impl Coordinator {
     fn collect(&mut self, frames: &Frames, replies: Replies, kind: u8) -> Result<Vec<Vote>, Fault> {
         let mut votes = Vec::with_capacity(3);
         for (id, active) in self.active.iter_mut().enumerate() {
+            // A pre-issued round cannot readmit a voter dropped by an older one.
+            if !*active {
+                continue;
+            }
             *active = false;
             let (Some(req), Some(reply)) = (&frames[id], &replies[id]) else {
                 continue;

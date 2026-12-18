@@ -37,3 +37,5 @@ jobs:
         run: python3 benchmarks/cluster.py --smoke > "$RUNNER_TEMP/cluster-smoke.json"
       - name: Verify parallel fan-out and durable payment batches
         run: python3 benchmarks/cluster.py --parallel --smoke > "$RUNNER_TEMP/parallel-smoke.json"
+      - name: Verify pipelined consensus and variable ready bursts
+        run: python3 benchmarks/cluster.py --pipeline --smoke > "$RUNNER_TEMP/pipeline-smoke.json"
