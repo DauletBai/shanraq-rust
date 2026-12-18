@@ -714,3 +714,29 @@ fn keep_alive_idle_sockets_expire() {
         assert!(socket.fill_buf().unwrap().is_empty());
     }
 }
+
+#[test]
+fn native_head_does_not_leak_a_body_into_the_next_response() {
+    let (_server, addr, mut socket) = persistent("native");
+    write!(socket.get_mut(),
+        "HEAD /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\nGET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ).unwrap();
+    let mut first = String::new();
+    socket.read_line(&mut first).unwrap();
+    // The application permits GET only, even though the transport understands HEAD.
+    assert!(first.starts_with("HTTP/1.1 405 "));
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert!(socket.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("content-length: ") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    assert!(length.is_some_and(|n| n > 0));
+    assert_eq!(read_reply(&mut socket, 200)["status"], "ok");
+    assert!(socket.fill_buf().unwrap().is_empty());
+}

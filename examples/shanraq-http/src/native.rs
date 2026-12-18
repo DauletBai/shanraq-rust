@@ -4,8 +4,8 @@ use crate::api::{Reply, Route, failure};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode, body::Bytes, header};
 use std::{
-    io::{self, Cursor, IoSlice, Write},
-    time::SystemTime,
+    io::{self, IoSlice, Write},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, net::TcpStream};
 
@@ -191,20 +191,67 @@ async fn receive(
     }))
 }
 
+// HTTP dates have second precision. Cache only the public timestamp, per
+// connection. A clock adjustment in either direction invalidates the entry.
+#[derive(Default)]
+struct Date {
+    second: Option<u64>,
+    text: [u8; 29],
+}
+
+impl Date {
+    fn at(&mut self, now: SystemTime) -> io::Result<&[u8]> {
+        let second = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        // httpdate requires the year to fit in four digits.
+        if second >= 253_402_300_800 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.second != Some(second) {
+            write!(&mut self.text[..], "{}", httpdate::HttpDate::from(now))?;
+            self.second = Some(second);
+        }
+        Ok(&self.text)
+    }
+}
+
+// Reply is Full<Bytes>: zero frames or exactly one data frame. Move its
+// original storage to the writer, without a general-purpose body collector.
+async fn payload(mut body: Full<Bytes>) -> Bytes {
+    match body.frame().await {
+        Some(Ok(frame)) => frame.into_data().expect("Full only yields data"),
+        Some(Err(never)) => match never {},
+        None => Bytes::new(),
+    }
+}
+
 fn encode(
     space: &mut [u8],
+    date: &mut Date,
     status: StatusCode,
     headers: &hyper::HeaderMap,
     size: usize,
     close: bool,
 ) -> io::Result<usize> {
-    let mut out = Cursor::new(space);
-    let connection = if close { "connection: close\r\n" } else { "" };
-    let date = httpdate::HttpDate::from(SystemTime::now());
-    write!(
-        out,
-        "HTTP/1.1 {status}\r\ndate: {date}\r\n{connection}content-length: {size}\r\n"
+    let capacity = space.len();
+    let mut out = space;
+    out.write_all(b"HTTP/1.1 ")?;
+    out.write_all(status.as_str().as_bytes())?;
+    out.write_all(b" ")?;
+    out.write_all(
+        status
+            .canonical_reason()
+            .unwrap_or("<unknown status code>")
+            .as_bytes(),
     )?;
+    out.write_all(b"\r\ndate: ")?;
+    out.write_all(date.at(SystemTime::now())?)?;
+    if close {
+        out.write_all(b"\r\nconnection: close")?;
+    }
+    write!(out, "\r\ncontent-length: {size}\r\n")?;
     for (name, value) in headers {
         if matches!(
             *name,
@@ -218,11 +265,18 @@ fn encode(
         out.write_all(b"\r\n")?;
     }
     out.write_all(b"\r\n")?;
-    Ok(out.position() as usize)
+    Ok(capacity - out.len())
 }
 
-async fn deliver(socket: &mut TcpStream, head: &[u8], body: &[u8]) -> io::Result<()> {
+async fn deliver(
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+    head: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
+    if body.is_empty() {
+        return socket.write_all(head).await;
+    }
     let mut slices = [IoSlice::new(head), IoSlice::new(body)];
     let mut rest = &mut slices[..];
     while !rest.is_empty() {
@@ -260,6 +314,7 @@ pub async fn serve_session<F: Future<Output = Reply>>(
     if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let mut date = Date::default();
     let mut queued = 0;
     loop {
         let (reply, head_only, close) =
@@ -276,10 +331,17 @@ pub async fn serve_session<F: Future<Output = Reply>>(
                 Err(status) => (failure(status, "invalid HTTP request"), false, true),
             };
         let (parts, body) = reply.into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let bytes = payload(body).await;
         // Keep any read-ahead intact. At most HEAD bytes can be queued.
         let output = &mut buffer.0[queued..queued + HEAD];
-        let end = encode(output, parts.status, &parts.headers, bytes.len(), close)?;
+        let end = encode(
+            output,
+            &mut date,
+            parts.status,
+            &parts.headers,
+            bytes.len(),
+            close,
+        )?;
         deliver(
             &mut socket,
             &output[..end],
@@ -357,6 +419,7 @@ mod tests {
 
     #[test]
     fn borrowed_parse_route_and_head_encoding_allocate_nothing() {
+        let mut date = Date::default();
         let mut output = [0; 512];
         let mut headers = hyper::HeaderMap::new();
         headers.insert(
@@ -372,6 +435,7 @@ mod tests {
                 assert_eq!(parsed.length, 42);
                 let n = encode(
                     &mut output,
+                    &mut date,
                     StatusCode::CREATED,
                     &headers,
                     black_box(42),
@@ -385,6 +449,109 @@ mod tests {
         let text = std::str::from_utf8(&output).unwrap();
         assert!(text.starts_with("HTTP/1.1 201 Created\r\n"));
         assert!(text.contains("\r\ncontent-length: 42\r\n"));
-        assert!(encode(&mut output[..20], StatusCode::OK, &headers, 0, true).is_err());
+        assert!(
+            encode(
+                &mut output[..20],
+                &mut date,
+                StatusCode::OK,
+                &headers,
+                0,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn date_tracks_whole_seconds_in_both_directions() {
+        use std::time::Duration;
+        let mut date = Date::default();
+        for ms in [0, 999, 1_000, 1_001, 0, 1_700_000_000_000] {
+            let now = UNIX_EPOCH + Duration::from_millis(ms);
+            assert_eq!(
+                date.at(now).unwrap(),
+                httpdate::fmt_http_date(now).as_bytes()
+            );
+        }
+        assert!(date.at(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn full_payload_keeps_original_storage_without_allocating() {
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        for size in [0, 1, 128, 65_536] {
+            let bytes = Bytes::from(vec![7; size]);
+            let original = bytes.as_ptr();
+            let body = Full::new(bytes);
+            let stats = allocation_counter::measure(|| {
+                let Poll::Ready(data) = std::pin::pin!(payload(body)).poll(&mut cx) else {
+                    panic!("Full must be immediately ready");
+                };
+                assert_eq!(data.len(), size);
+                if size != 0 {
+                    assert_eq!(data.as_ptr(), original);
+                }
+            });
+            assert_eq!(stats.count_total, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_survives_short_writes_across_the_header_boundary() {
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+        for capacity in [1, head.len() - 1, head.len(), head.len() + 1, 128] {
+            for body in [b"hello".as_slice(), b""] {
+                let (mut writer, mut reader) = tokio::io::duplex(capacity);
+                let write = async move {
+                    deliver(&mut writer, head, body).await.unwrap();
+                };
+                let mut actual = Vec::new();
+                let (_, read) = tokio::join!(write, reader.read_to_end(&mut actual));
+                assert_eq!(read.unwrap(), head.len() + body.len());
+                assert_eq!(actual, [head.as_slice(), body].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_owns_framing_and_preserves_repeated_headers() {
+        let mut headers = hyper::HeaderMap::new();
+        for key in [
+            header::CONTENT_LENGTH,
+            header::CONNECTION,
+            header::TRANSFER_ENCODING,
+            header::DATE,
+        ] {
+            headers.insert(key, header::HeaderValue::from_static("ignored"));
+        }
+        for value in ["a", "b"] {
+            headers.append(header::SET_COOKIE, header::HeaderValue::from_static(value));
+        }
+        let mut space = [0; 512];
+        let mut date = Date::default();
+        for close in [false, true] {
+            for size in [0, 1, usize::MAX] {
+                let n =
+                    encode(&mut space, &mut date, StatusCode::OK, &headers, size, close).unwrap();
+                let stamp = std::str::from_utf8(&date.text).unwrap();
+                let connection = if close { "connection: close\r\n" } else { "" };
+                let expected = format!(
+                    "HTTP/1.1 200 OK\r\ndate: {stamp}\r\n{connection}content-length: {size}\r\nset-cookie: a\r\nset-cookie: b\r\n\r\n"
+                );
+                assert_eq!(&space[..n], expected.as_bytes());
+                assert!(
+                    encode(
+                        &mut space[..n - 1],
+                        &mut date,
+                        StatusCode::OK,
+                        &headers,
+                        size,
+                        close
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 }
