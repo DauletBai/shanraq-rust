@@ -48,7 +48,7 @@ cargo test --locked --offline -p shanraq-http --lib -- --nocapture
 
 ## Reuse a connection
 
-To opt in, add `SHANRAQ_HTTP_KEEP_ALIVE=1` to the server command above. Set `SHANRAQ_HTTP_ENGINE=native` as well to exercise Shanraq’s own HTTP/1.1 connection loop. The default engine is Hyper. Both allow up to 64 sockets with this option and share one bounded 16-entry payment queue. Set the option to `0` or unset it to restore one request per socket.
+To opt in, add `SHANRAQ_HTTP_KEEP_ALIVE=1` to the server command above. Set `SHANRAQ_HTTP_ENGINE=native` as well to exercise Shanraq’s own HTTP/1.1 connection loop. The default engine is Hyper. Both allow up to 64 sockets with this option and use the same bounded 32-entry writer queue per server. Set the option to `0` or unset it to restore one request per socket.
 
 Try two public health requests in one curl process. Check the verbose output for reuse.
 
@@ -127,11 +127,17 @@ SHANRAQ_AUDITOR_TOKEN="$auditor" \
 
 A valid older image needs a new vote for each later slot. Slots include XML bindings and can outnumber postings. A wrong anchor, unreadable image or missing majority stops recovery. Investigate before choosing another mode. Neither snapshots nor local agreement protect against rollback of all journals. Keep independent backups.
 
+## Scheduling and latency diagnostics
+
+Native advances through complete requests already in the socket buffer. It moves a partial header to the front only when it needs another read. After eight consecutive responses with unread input, the task yields to the runtime so other connections can run. The four-second absolute deadline still applies to the entire session.
+
+For synthetic local diagnostics only, build the binary with `--features latency-profile`. After Ctrl+C and connection drain, it prints one JSON line on stdout with up to 1,024 samples per stage. The normal build omits the instrumentation. See the [diagnostic runner](../../benchmarks/cross/README.md#native-latency-profile) for the measurement boundaries.
+
 ## Group commit
 
 Replicated sessions group adjacent ready payments by default. A single request proceeds immediately. To exercise the individual-write control, insert `--serial` before `--create` or `--open`. Both modes use the same book identity, journal format, role checks, audit policy and quorum size.
 
-One writer drains at most 16 ready requests at a time. A balance, receipt or audit read ends the current group. Each request keeps its own credential and outcome. Invalid inputs, repeated payment IDs, conflicting XML references and insufficient funds use ordered individual processing. An earlier credit may fund a later debit. The writer never queues an unfunded instruction for later settlement.
+One writer drains at most 16 ready requests by default, or 32 with keep-alive. It does not wait to fill a group. The larger limit lets 64 active clients share fewer journal barriers under load. A balance, receipt or audit read ends the current group. Each request keeps its own credential and outcome. Invalid inputs, repeated payment IDs, conflicting XML references and insufficient funds use ordered individual processing. An earlier credit may fund a later debit. The writer never queues an unfunded instruction for later settlement.
 
 For eligible groups, the active voters append independently replayable records and sync their journals in parallel. A verified majority must acknowledge the entire group before the writer returns any successful receipt. The writer joins the local tasks before processing the next group. After an uncertain vote, the writer refuses further settlements and reads of settlement state until recovery. A crash can leave a prefix. Reopen the same book and retry the original IDs.
 
@@ -182,7 +188,7 @@ The first check requires a complete history from sequence one. For later windows
 
 ## Resource limits
 
-- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections by default (64 with keep-alive). Grouped writes use up to two additional scoped threads. A full task set pauses acceptance. The operating system may queue other connections.
+- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections by default (32 entries and 64 connections with keep-alive). Grouped writes use up to two additional scoped threads. A full task set pauses acceptance. The operating system may queue other connections.
 - One request per connection by default. The four-second deadline starts at acceptance and covers request processing and response delivery. A slow client can lose its connection without receiving an HTTP status.
 - Up to 32 headers, an 8192-byte HTTP/1 read buffer limit and body limits of 1,024 bytes for JSON and 8,192 bytes for XML.
 - Up to 1024 journal entries. Existing IDs remain available for retries when the journal fills. The example never silently evicts a posting.

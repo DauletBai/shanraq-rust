@@ -21,18 +21,23 @@ impl Transport for Local {
 // and join every writer before allowing another command on this book.
 impl BatchTransport for Local {
     fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
+        #[cfg(feature = "latency-profile")]
+        let started = std::time::Instant::now();
         let [a, b, c] = &mut self.0;
         let send = |node: &mut Voter, i: usize| {
             node.handle_batch(frames[i].as_ref()?, payload)
                 .ok()
                 .flatten()
         };
-        std::thread::scope(|scope| {
+        let replies = std::thread::scope(|scope| {
             let x = scope.spawn(|| send(a, 0));
             let y = scope.spawn(|| send(b, 1));
             let z = send(c, 2);
             [x.join().unwrap(), y.join().unwrap(), z]
-        })
+        });
+        #[cfg(feature = "latency-profile")]
+        crate::latency::VOTERS.elapsed(started);
+        replies
     }
 }
 

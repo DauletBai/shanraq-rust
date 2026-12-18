@@ -127,6 +127,18 @@ fn canonical_sequence(segment: &str) -> usize {
 
 impl Sandbox {
     pub fn new(address: SocketAddr) -> Result<Self, Error> {
+        Self::with_sessions(address, false)
+    }
+
+    /// Match the writer to the server's socket budget. At most half of a
+    /// 64-session burst may enter one group, leaving a fresh scheduling
+    /// boundary for queued reads, cancellation checks and follow-up requests.
+    pub fn with_sessions(address: SocketAddr, sessions: bool) -> Result<Self, Error> {
+        let limit = if sessions {
+            crate::SESSION_LIMIT / 2
+        } else {
+            crate::CONNECTIONS
+        };
         let grant = |name, role, var| {
             let token = std::env::var(var).map_err(|_| Error::Configuration)?;
             Grant::new(name, role, &token)
@@ -149,7 +161,7 @@ impl Sandbox {
             "Audit public key: {}",
             serde_json::to_string(&service.public_key()).expect("key bytes")
         );
-        let (writer, queue) = mpsc::channel(crate::CONNECTIONS);
+        let (writer, queue) = mpsc::channel(limit);
         tokio::task::spawn_blocking(move || run_writer(service, queue));
         Ok(Self {
             host: HeaderValue::from_str(&address.to_string()).expect("numeric socket address"),
@@ -159,7 +171,18 @@ impl Sandbox {
 
     async fn access(&self, token: Option<String>, action: Action) -> Reply {
         let (tx, rx) = oneshot::channel();
-        if self.writer.send(Job { token, action, tx }).await.is_err() {
+        if self
+            .writer
+            .send(Job {
+                #[cfg(feature = "latency-profile")]
+                submitted: std::time::Instant::now(),
+                token,
+                action,
+                tx,
+            })
+            .await
+            .is_err()
+        {
             return rejected(Error::Unavailable);
         }
         rx.await.unwrap_or_else(|_| rejected(Error::Unavailable))
@@ -272,18 +295,21 @@ enum Action {
     Post { xml: bool, body: BodyResult },
 }
 struct Job {
+    #[cfg(feature = "latency-profile")]
+    submitted: std::time::Instant,
     token: Option<String>,
     action: Action,
     tx: oneshot::Sender<Reply>,
 }
 
 fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
-    let mut pending = Vec::with_capacity(crate::CONNECTIONS);
+    let limit = queue.max_capacity();
+    let mut pending = Vec::with_capacity(limit);
     while let Some(first) = queue.blocking_recv() {
         // Drain only ready work. Reads fence adjacent groups. A cancelled
         // waiter can be skipped until admission, never after submission.
         let mut next = Some(first);
-        for _ in 0..crate::CONNECTIONS {
+        for _ in 0..limit {
             let Some(job) = next.take().or_else(|| queue.try_recv().ok()) else {
                 break;
             };
@@ -318,6 +344,14 @@ fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
     if pending.is_empty() {
         return;
     }
+    #[cfg(feature = "latency-profile")]
+    {
+        let now = std::time::Instant::now();
+        crate::latency::GROUP.record(pending.len() as u64);
+        for job in pending.iter() {
+            crate::latency::WAIT.record(now.duration_since(job.submitted).as_nanos() as u64);
+        }
+    }
     // Invalid transport bodies still pass through the role and audit checks.
     let mut payments = Vec::with_capacity(pending.len());
     let inputs: Vec<_> = pending
@@ -349,7 +383,11 @@ fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
             (job.token.as_deref(), input)
         })
         .collect();
+    #[cfg(feature = "latency-profile")]
+    let started = std::time::Instant::now();
     let answers = engine.submit_group(&inputs);
+    #[cfg(feature = "latency-profile")]
+    crate::latency::SUBMIT.elapsed(started);
     let replies: Vec<_> = pending
         .iter()
         .zip(payments)

@@ -125,15 +125,24 @@ fn wants_close(headers: &hyper::HeaderMap) -> bool {
 async fn receive(
     socket: &mut TcpStream,
     space: &mut [u8],
-    queued: &mut usize,
+    queued: &mut std::ops::Range<usize>,
     persistent: bool,
 ) -> Result<Option<Frame>, StatusCode> {
     // A single socket read can contain the next request or a prefix of it.
-    let mut used = std::mem::take(queued);
-    let mut start = 0;
+    let unread = std::mem::take(queued);
+    let mut first = unread.start;
+    let mut used = unread.end;
+    let mut start = first;
     let end = loop {
         if let Some(i) = space[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
             break start + i + 4;
+        }
+        // Compact only a partial head that needs another read. A burst of
+        // complete frames advances through the original buffer in place.
+        if first != 0 {
+            space.copy_within(first..used, 0);
+            used -= first;
+            first = 0;
         }
         if used == HEAD {
             return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
@@ -147,7 +156,7 @@ async fn receive(
     };
     let (head, body) = space.split_at_mut(end);
     let mut fields = [httparse::EMPTY_HEADER; 32];
-    let parsed = parse(head, &mut fields)?;
+    let parsed = parse(&head[first..], &mut fields)?;
     let n = parsed.length;
     let mut request = Request::builder().method(parsed.method).uri(parsed.path);
     for h in parsed.headers {
@@ -181,8 +190,7 @@ async fn receive(
     }
     let request = request.map(|_| Full::new(Bytes::copy_from_slice(&body[..n])));
     if have > n && !close {
-        *queued = have - n;
-        space.copy_within(end + n..used, 0);
+        *queued = end + n..used;
     }
     Ok(Some(Frame {
         route,
@@ -315,7 +323,8 @@ pub async fn serve_session<F: Future<Output = Reply>>(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let mut date = Date::default();
-    let mut queued = 0;
+    let mut queued = 0..0;
+    let mut burst = 0;
     loop {
         let (reply, head_only, close) =
             match receive(&mut socket, &mut buffer.0, &mut queued, persistent).await {
@@ -330,10 +339,12 @@ pub async fn serve_session<F: Future<Output = Reply>>(
                 }
                 Err(status) => (failure(status, "invalid HTTP request"), false, true),
             };
+        #[cfg(feature = "latency-profile")]
+        let started = std::time::Instant::now();
         let (parts, body) = reply.into_parts();
         let bytes = payload(body).await;
         // Keep any read-ahead intact. At most HEAD bytes can be queued.
-        let output = &mut buffer.0[queued..queued + HEAD];
+        let output = &mut buffer.0[queued.end..queued.end + HEAD];
         let end = encode(
             output,
             &mut date,
@@ -348,16 +359,30 @@ pub async fn serve_session<F: Future<Output = Reply>>(
             if head_only { &[] } else { &bytes },
         )
         .await?;
+        #[cfg(feature = "latency-profile")]
+        crate::latency::DELIVERY.elapsed(started);
         if close {
             socket.shutdown().await?;
-            if !parts.status.is_client_error() {
+            if !persistent && !parts.status.is_client_error() {
                 return Ok(());
             }
             break;
         }
+        // A fully buffered pipeline can otherwise stay runnable through
+        // many immediate writes on the single HTTP worker.
+        if queued.is_empty() {
+            burst = 0;
+        } else {
+            burst += 1;
+            if burst == 8 {
+                tokio::task::yield_now().await;
+                burst = 0;
+            }
+        }
     }
-    // Closing with unread bytes may reset the connection before the peer
-    // sees the rejection. After the FIN, discard at most one buffer, briefly.
+    // Even a successful Connection: close can race the next pipelined
+    // segment. After the FIN, briefly discard at most one buffer so unread
+    // bytes do not reset the connection. Never dispatch another request.
     {
         let drain = async {
             let mut used = 0;

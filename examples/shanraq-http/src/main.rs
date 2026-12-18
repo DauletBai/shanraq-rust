@@ -51,7 +51,7 @@ async fn main() -> io::Result<()> {
     let mut idle = Vec::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    let app = api::Sandbox::new(address).map_err(io::Error::other)?;
+    let app = api::Sandbox::with_sessions(address, persistent).map_err(io::Error::other)?;
     let mut tasks = JoinSet::<Option<native::Buffer>>::new();
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
@@ -100,5 +100,7 @@ async fn main() -> io::Result<()> {
     while let Some(result) = tasks.join_next().await {
         result.map_err(io::Error::other)?;
     }
+    #[cfg(feature = "latency-profile")]
+    println!("{}", shanraq_http::latency::snapshot());
     Ok(())
 }

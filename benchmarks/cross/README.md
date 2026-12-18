@@ -69,6 +69,26 @@ Each client sends one request at a time on its own TCP connection. A fresh proce
 
 At 16 clients, compare Keep with Close under the same client, payloads, 64-socket server limit and fixed-length response reader. Close opens a new TCP connection per request. Both modes include connection setup when needed and stop at the last response byte. Historical single-use reports timed through EOF and have a different workload. Do not merge the two suites. The 64-client load changes the total request count. Use comparisons within each row of the workload table.
 
-One HTTP worker runs per participant. Native and the Hyper family use a four-second absolute session deadline. Actix uses its four-second idle timeout. Timed requests use neither TLS nor a proxy. All payments go to the same 16-entry writer queue and three local journals. After restart, one untimed reader connection checks every payment receipt for each participant, including the Close control. The report checks the measured connection counts, per-round rates, percentiles and recovered receipts. Peak RSS includes process startup. Per-round p99 is sensitive to occasional delays, especially with short samples.
+One HTTP worker runs per participant. Native and the Hyper family use a four-second absolute session deadline. Actix uses its four-second idle timeout. Timed requests use neither TLS nor a proxy. Keep and Close both use a 32-entry writer queue, up to 32 ready requests per group and three local journals for every adapter. The single-use suites outside `--sessions` retain the 16-entry queue. Earlier sessions reports used a limit of 16. Compare queue changes separately from transport differences. After restart, one untimed reader connection checks every payment receipt for each participant, including the Close control. The report checks the measured connection counts, per-round rates, percentiles and recovered receipts. Peak RSS includes process startup. Per-round p99 is sensitive to occasional delays, especially with short samples.
 
 For private battery experiments on macOS, omit `--require-ac` on both runs and pass `--local` to `compare.py`. This mode still requires one consistent power source across all checks and Low Power Mode off. Never merge these runs with AC results. The default verifier requires external power on macOS.
+
+
+## Native latency profile
+
+Run from the repository root with Rust 1.99.0, both workspaces fetched and the default target directories. This separate experiment uses the Native example server with diagnostics enabled. Do not rank these samples against normal builds.
+
+```sh
+cargo build --release --locked --offline -p shanraq-http --bin shanraq-http --features latency-profile -j2
+cargo build --release --locked --offline --manifest-path benchmarks/cross/Cargo.toml --bin load -j2
+python3 benchmarks/cross/profile_native.py target/release/shanraq-http benchmarks/cross/target/release/load --clients 64 > profile.json
+```
+
+The client sends 1,024 synthetic payments without warmup, checks every receipt and closes the sockets. The runner requests a graceful shutdown, checks all three journal histories and emits the client samples and server stages. Choose 16, 32 or 64 clients. Each stage has a separate bounded sample buffer. No credentials or payment bodies are recorded.
+
+- `queue_ns` measures each admitted post from the start of the channel send through the start of its group, including backpressure.
+- `group_size` and `submit_ns` describe each group and the duration of the engine submission, including authorization and settlement.
+- `local_batch_ns` measures the local parallel voter calls through the final join for grouped journal writes. This is a subset of submission time. Single writes have no batch sample.
+- `native_delivery_ns` spans response encoding and the socket write on the server. It excludes network delivery to the client.
+
+The series have different units of observation and no cross-stage request identifiers. Do not add their percentiles. A slow group can delay many queued requests.

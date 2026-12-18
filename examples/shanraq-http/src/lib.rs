@@ -2,6 +2,8 @@
 pub mod api;
 #[cfg(feature = "cluster")]
 pub mod cluster;
+#[cfg(feature = "latency-profile")]
+pub mod latency;
 pub mod local;
 pub mod native;
 pub const CONNECTIONS: usize = 16;

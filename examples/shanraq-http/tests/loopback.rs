@@ -740,3 +740,29 @@ fn native_head_does_not_leak_a_body_into_the_next_response() {
     assert_eq!(read_reply(&mut socket, 200)["status"], "ok");
     assert!(socket.fill_buf().unwrap().is_empty());
 }
+
+#[test]
+fn native_pipelined_burst_preserves_order_across_buffer_boundaries() {
+    let (_server, addr, mut socket) = persistent("native");
+    let health = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let denied = format!("GET /v1/balances HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let mut burst = String::new();
+    for _ in 0..96 {
+        burst.push_str(&health);
+        burst.push_str(&denied);
+    }
+    assert!(burst.len() > 8192);
+    let last = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Padding: {}\r\nConnection: close\r\n\r\n",
+        "x".repeat(8000)
+    );
+    burst.push_str(&last[..32]);
+    socket.get_mut().write_all(burst.as_bytes()).unwrap();
+    for _ in 0..96 {
+        assert_eq!(read_reply(&mut socket, 200)["status"], "ok");
+        read_reply(&mut socket, 401);
+    }
+    socket.get_mut().write_all(&last.as_bytes()[32..]).unwrap();
+    assert_eq!(read_reply(&mut socket, 200)["status"], "ok");
+    assert!(socket.fill_buf().unwrap().is_empty());
+}

@@ -29,6 +29,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt", "signal", "time", "sync"] }
 
 [features]
+latency-profile = []
 cluster = ["shanraq-recovery/mtls"]
 
 [dev-dependencies]

@@ -158,7 +158,10 @@ async fn main() -> io::Result<()> {
     match env::var("CROSS_PROFILE").unwrap().as_str() {
         "payment" => assert!(
             SERVICE
-                .set(Sandbox::new(addr).map_err(io::Error::other)?)
+                .set(
+                    Sandbox::with_sessions(addr, limit == shanraq_http::SESSION_LIMIT)
+                        .map_err(io::Error::other)?
+                )
                 .is_ok()
         ),
         "json" => {}
