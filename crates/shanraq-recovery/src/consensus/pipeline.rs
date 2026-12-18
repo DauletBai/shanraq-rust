@@ -19,6 +19,7 @@ pub trait PipelineTransport: Transport {
 pub struct Pipeline {
     width: usize,
     adaptive: bool,
+    depth: usize,
 }
 
 impl Pipeline {
@@ -29,6 +30,7 @@ impl Pipeline {
         Ok(Self {
             width,
             adaptive: false,
+            depth: PIPELINE_DEPTH,
         })
     }
 
@@ -36,7 +38,17 @@ impl Pipeline {
         Self {
             width: 8,
             adaptive: true,
+            depth: PIPELINE_DEPTH,
         }
+    }
+
+    /// Limit outstanding rounds to one when voters share a storage device.
+    /// Voters still run in parallel. Independent disks can use the default
+    /// four-round window. This choice never changes the batch size.
+    #[must_use]
+    pub fn paced(mut self) -> Self {
+        self.depth = 1;
+        self
     }
 
     /// Current cap. The last partial batch is sent immediately.
@@ -86,11 +98,12 @@ impl Coordinator {
         base.checked_add(records.len() as u64)
             .ok_or(Fault::Inconsistent)?;
         policy.adjust(records.len());
-        let mut pending = VecDeque::with_capacity(PIPELINE_DEPTH);
+        let mut pending =
+            VecDeque::with_capacity(policy.depth.min(records.len().div_ceil(policy.width)));
         let mut results = Vec::with_capacity(records.len());
         let mut start = 0;
         while results.len() < records.len() {
-            while pending.len() < PIPELINE_DEPTH && start < records.len() {
+            while pending.len() < policy.depth && start < records.len() {
                 let end = (start + policy.width).min(records.len());
                 let (kind, body, payload) = if end == start + 1 {
                     (ACCEPT, records[start], &[][..])

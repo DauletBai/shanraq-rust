@@ -109,12 +109,17 @@ pub(super) fn run(net: Network, mode: &str, warmup: u64, count: u64) -> Result<(
         "parallel-8" => measure(net.with_reuse().into_parallel()?, warmup, count, 8),
         "parallel-32" => measure(net.with_reuse().into_parallel()?, warmup, count, 32),
         "barrier-32" | "barrier-64" | "pipe-32" | "pipe-64" | "adaptive" | "mixed-32"
-        | "mixed-adaptive" => {
+        | "mixed-adaptive" | "barrier-128" | "paced-32" | "paced-64" | "paced-128" => {
             let mut policy = match mode {
                 "adaptive" | "mixed-adaptive" => Pipeline::adaptive(),
-                "pipe-64" | "barrier-64" => Pipeline::fixed(64)?,
+                "pipe-64" | "barrier-64" | "paced-64" => Pipeline::fixed(64)?,
+                "barrier-128" | "paced-128" => Pipeline::fixed(128)?,
                 _ => Pipeline::fixed(32)?,
             };
+            let paced = mode.starts_with("paced-");
+            if paced {
+                policy = policy.paced();
+            }
             let bursts: &[u64] = if mode.starts_with("mixed-") {
                 &[1, 15, 32, 80]
             } else {
@@ -125,6 +130,7 @@ pub(super) fn run(net: Network, mode: &str, warmup: u64, count: u64) -> Result<(
                 warmup,
                 count,
                 128,
+                paced,
                 |leader, links, mut first| {
                     let mut rounds = 0;
                     for &size in bursts {
@@ -156,7 +162,7 @@ pub(super) fn run(net: Network, mode: &str, warmup: u64, count: u64) -> Result<(
 }
 
 fn measure(net: impl BatchTransport, warmup: u64, count: u64, width: u64) -> Result<()> {
-    run_windows(net, warmup, count, width, |leader, links, n| {
+    run_windows(net, warmup, count, width, false, |leader, links, n| {
         payments(leader, links, n, width)?;
         Ok(1)
     })
@@ -167,6 +173,7 @@ fn run_windows<T: BatchTransport>(
     warmup: u64,
     count: u64,
     width: u64,
+    batched_repair: bool,
     mut run: impl FnMut(&mut Coordinator, &mut Links<T>, u64) -> Result<usize>,
 ) -> Result<()> {
     assert_eq!(warmup % width + count % width, 0);
@@ -203,9 +210,17 @@ fn run_windows<T: BatchTransport>(
         payments(&mut leader, &mut links, n, 1)?;
     }
     links.isolated = None;
+    links.replies = [0; 3];
     let start = Instant::now();
-    assert_eq!(leader.catch_up(&mut links, 2)?, gap);
+    let copied = if batched_repair {
+        leader.catch_up_batched(&mut links, 2)?
+    } else {
+        leader.catch_up(&mut links, 2)?
+    };
     let repair = start.elapsed().as_nanos();
+    assert_eq!(copied, gap);
+    // One probe, two prefix reads and either one grouped vote or 16 single votes.
+    assert_eq!(links.replies[2], if batched_repair { 4 } else { 19 });
     links.isolated = Some(0);
     let last = total + gap + 1;
     payments(&mut leader, &mut links, last, 1)?;

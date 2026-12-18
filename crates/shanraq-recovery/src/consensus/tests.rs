@@ -792,3 +792,115 @@ fn adaptive_windows_validate_before_writing_and_follow_demand() {
     }
     assert_eq!(leader.day().journal().len(), 1);
 }
+
+#[test]
+fn paced_window_keeps_width_and_stops_issuing_after_loss() {
+    let mut net = Window::new("paced", vec![7, 1]);
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    let mut policy = Pipeline::fixed(2).unwrap().paced();
+    let commands: Vec<_> = (0..9).map(|n| pay(&format!("p{n}"), 1)).collect();
+    assert!(matches!(
+        leader.submit_ready(&mut net, &mut policy, &commands),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert_eq!((net.sent, net.drained, net.peak), (2, 2, 1));
+    assert_eq!(leader.decided(), 2);
+    net.net.restart();
+    let mut next = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    assert_eq!(next.decided(), 4);
+    let outcomes = next.submit_ready(&mut net, &mut policy, &commands).unwrap();
+    assert!(outcomes.iter().all(Result::is_ok));
+    assert_eq!(next.day().journal().len(), 9);
+    assert_eq!((net.sent, net.drained, net.peak), (7, 7, 1));
+}
+
+struct RepairLink {
+    net: Cluster,
+    sizes: Vec<usize>,
+    cut_quorum: bool,
+    drop_ack: bool,
+}
+impl Transport for RepairLink {
+    fn exchange(&mut self, id: u8, req: &Request) -> Option<Reply> {
+        self.net.exchange(id, req)
+    }
+}
+impl BatchTransport for RepairLink {
+    fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
+        assert!(frames[0].is_none() && frames[1].is_none() && frames[2].is_some());
+        self.sizes.push(payload.len() / command::SIZE);
+        let mut replies = self.net.broadcast_batch(frames, payload);
+        if self.cut_quorum {
+            self.net.online = 5;
+        }
+        if self.drop_ack {
+            replies[2] = None;
+        }
+        replies
+    }
+}
+
+#[test]
+fn grouped_repair_resumes_from_disk_with_a_single_slot_tail() {
+    let mut net = Cluster::new("repair-groups");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    net.online = 3;
+    let repeated: Vec<_> = (0..MAX_GROUP).map(|_| pay("same", 2)).collect();
+    leader.submit_batch(&mut net, &repeated).unwrap();
+    assert!(leader.submit(&mut net, pay("same", 3)).unwrap().is_err());
+    net.online = 7;
+    let mut link = RepairLink {
+        net,
+        sizes: vec![],
+        cut_quorum: false,
+        drop_ack: true,
+    };
+    assert!(matches!(
+        leader.catch_up_batched(&mut link, 2),
+        Err(Fault::Unavailable)
+    ));
+    assert!(!leader.active[2]);
+    assert_eq!(link.sizes, [MAX_GROUP]);
+    link.net.restart();
+    assert_eq!(leader.catch_up_batched(&mut link, 2).unwrap(), 1);
+    assert_eq!(leader.catch_up_batched(&mut link, 2).unwrap(), 0);
+    assert_eq!(link.sizes, [MAX_GROUP]);
+    assert_eq!(link.net.nodes[0].votes, link.net.nodes[2].votes);
+    assert_eq!(leader.day().journal().len(), 1);
+    link.net.online = 6;
+    leader.submit(&mut link, pay("new", 1)).unwrap().unwrap();
+    assert_eq!(leader.day().balance("A").unwrap().booked, usd(97));
+}
+
+#[test]
+fn grouped_repair_needs_original_majority_after_last_write() {
+    let mut net = Cluster::new("group-fence");
+    let now = Instant::now();
+    let mut election = Election::new(BOOK, 0, Duration::from_secs(1), now).unwrap();
+    assert!(
+        election
+            .tick(now + Duration::from_secs(2), &mut net)
+            .unwrap()
+    );
+    net.online = 3;
+    let commands: Vec<_> = (0..MAX_GROUP).map(|_| pay("once", 1)).collect();
+    election.submit_batch(&mut net, &commands).unwrap();
+    election.submit_batch(&mut net, &commands[..2]).unwrap();
+    net.online = 7;
+    let mut link = RepairLink {
+        net,
+        sizes: vec![],
+        cut_quorum: true,
+        drop_ack: false,
+    };
+    assert!(matches!(
+        election.catch_up_batched(&mut link, 2),
+        Err(Fault::NoQuorum)
+    ));
+    assert_eq!(link.sizes, [MAX_GROUP, 2]);
+    assert_eq!(election.ballot(), None);
+    link.net.restart();
+    let next = Coordinator::campaign(BOOK, 8, &mut link).unwrap();
+    assert_eq!(next.decided(), MAX_GROUP as u64 + 2);
+    assert_eq!(next.day().journal().len(), 1);
+}

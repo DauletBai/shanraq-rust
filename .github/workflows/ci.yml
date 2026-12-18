@@ -39,3 +39,5 @@ jobs:
         run: python3 benchmarks/cluster.py --parallel --smoke > "$RUNNER_TEMP/parallel-smoke.json"
       - name: Verify pipelined consensus and variable ready bursts
         run: python3 benchmarks/cluster.py --pipeline --smoke > "$RUNNER_TEMP/pipeline-smoke.json"
+      - name: Check shared storage pacing and grouped voter repair
+        run: python3 benchmarks/cluster.py --io --smoke > "$RUNNER_TEMP/io-smoke.json"

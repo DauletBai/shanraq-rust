@@ -49,7 +49,10 @@ impl Voter {
         frame[0] = ACCEPT;
         let mut head = self.head;
         let (records, _) = payload.as_chunks::<{ command::SIZE }>();
-        let mut bytes = Vec::with_capacity(records.len() * (frame.len() + head.len()));
+        // A rejected group may have left an encoded prefix in scratch space.
+        let bytes = &mut self.batch_bytes;
+        bytes.clear();
+        bytes.reserve_exact(records.len() * (frame.len() + head.len()));
         for (offset, record) in records.iter().enumerate() {
             if !canonical(record) {
                 return Ok(None);
@@ -61,7 +64,7 @@ impl Voter {
             bytes.extend_from_slice(&head);
         }
         self.disabled = true;
-        self.file.write_all(&bytes)?;
+        self.file.write_all(bytes)?;
         self.file.sync_all()?;
         self.head = head;
         for &record in records {

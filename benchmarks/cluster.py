@@ -68,6 +68,7 @@ def measure(binary, case):
             expected = groups
             if case.get("width") == 128:
                 expected *= {"barrier-32":4,"barrier-64":2,"pipe-32":4,"pipe-64":2,
+                             "barrier-128":1,"paced-32":4,"paced-64":2,"paced-128":1,
                              "adaptive":2,"mixed-32":6,"mixed-adaptive":5}[name]
                 if name == "adaptive" and warmup == 0:
                     expected += 6 + (2 if groups > 1 else 0)
@@ -97,6 +98,7 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--rounds", type=int, default=5, choices=range(3, 16, 2))
     suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--io", action="store_true", help="compare pacing and repair on shared storage")
     suites.add_argument("--pipeline", action="store_true", help="compare barriers, pipeline and adaptive batches")
     suites.add_argument("--parallel", action="store_true", help="compare serial and parallel replication with ready groups")
     args = parser.parse_args()
@@ -113,8 +115,11 @@ def main():
         cases = [dict(name=name, width=width, mode=mode, warmup=0 if mode == "cold" else 32,
                       count=32 if args.smoke else 1024, runs=[])
                  for mode in ("cold", "warm") for name, width in profiles]
-    if args.pipeline:
+    if args.pipeline or args.io:
         names = ["barrier-32", "pipe-32", "barrier-64", "pipe-64", "adaptive", "mixed-32", "mixed-adaptive"]
+        if args.io:
+            names = ["barrier-32", "pipe-32", "paced-32", "barrier-64", "pipe-64",
+                     "paced-64", "barrier-128", "paced-128"]
         cases = [dict(name=name, width=128, mode=mode, warmup=0 if mode == "cold" else 256,
                       count=128 if args.smoke else 4096, runs=[])
                  for mode in ("cold", "warm") for name in names]
@@ -133,10 +138,16 @@ def main():
     if args.parallel:
         report.update(suite="parallel", transport="loopback mTLS 1.3, reused up to 256 exchanges",
                       latency="one sample per ready group through final receipt, nearest rank per round")
-    if args.pipeline:
+    if args.pipeline or args.io:
         report.update(suite="pipeline", depth=4, bursts=[128], mixed_bursts=[1,15,32,80],
                       transport="loopback mTLS 1.3, reused up to 256 exchanges",
                       latency="one sample per 128 payments through final receipt, nearest rank per round")
+    if args.io:
+        report.update(suite="io", mixed_bursts=[])
+        for case in cases:
+            family, cap = case["name"].split("-")
+            case.update(cap=int(cap), depth=4 if family == "pipe" else 1,
+                        repair_writes=1 if family == "paced" else 16)
     for i in range(rounds):
         for case in cases[::1 if i % 2 == 0 else -1]:
             case["runs"].append(measure(binary, case))

@@ -137,6 +137,10 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
+## Consensus I/O and recovery
+
+When voters share a disk, try `Pipeline::fixed(32)?.paced()` to finish one round before sending the next. All three voters still process each round concurrently. Use `catch_up_batched` to sync up to 128 missing commands together on a returning voter. See [recovery guarantees and limits](crates/shanraq-recovery/CONSENSUS.md#shared-storage-and-grouped-repair) and [repeat the comparison](benchmarks/README.md#consensus-io).
+
 ## Pipelined consensus and adaptive batching
 
 Use [submit_ready](crates/shanraq-recovery/CONSENSUS.md#pipelined-consensus) to overlap up to four ordered rounds across three voters. A reusable policy adapts the batch cap to ready demand. Fixed caps remain available for repeatable comparisons. The [pipeline benchmark](benchmarks/README.md#pipelined-consensus) measures steady and mixed bursts separately.

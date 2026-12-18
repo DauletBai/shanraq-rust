@@ -98,6 +98,7 @@ pub struct Voter {
     ballot: u64,
     activity: u64,
     votes: Vec<Vote>,
+    batch_bytes: Vec<u8>,
     head: Digest32,
     disabled: bool,
 }
@@ -133,6 +134,7 @@ impl Voter {
             ballot: 0,
             activity: 0,
             votes: Vec::new(),
+            batch_bytes: Vec::new(),
             head,
             disabled: false,
         };

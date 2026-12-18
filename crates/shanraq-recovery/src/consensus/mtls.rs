@@ -50,6 +50,7 @@ struct Channel {
     tls: ClientConnection,
     socket: Socket,
     remaining: usize,
+    message: Vec<u8>,
 }
 impl Socket {
     fn remaining(&self) -> io::Result<Duration> {
@@ -138,6 +139,7 @@ impl Network {
             tls,
             socket,
             remaining: SESSION_FRAMES,
+            message: Vec::new(),
         })
     }
 
@@ -164,10 +166,12 @@ impl Network {
             stream.write_all(request)?;
         } else {
             // Write a contiguous TLS message so the header cannot stall the body.
-            let mut message = Vec::with_capacity(request.len() + payload.len());
+            let message = &mut channel.message;
+            message.clear();
+            message.reserve_exact(request.len() + payload.len());
             message.extend_from_slice(request);
             message.extend_from_slice(payload);
-            stream.write_all(&message)?;
+            stream.write_all(message)?;
         }
         stream.flush()?;
         let mut reply: Reply = [0; 40 + command::SIZE];
@@ -249,6 +253,7 @@ impl Endpoint {
         if tls.alpn_protocol() != Some(PROTOCOL) {
             return Err(ServeError::Refused);
         }
+        let mut body = Vec::new();
         for frame in 0..frames {
             if frame > 0 {
                 socket.1 = deadline(self.timeout)?;
@@ -261,7 +266,7 @@ impl Endpoint {
             }
             let reply = if request[0] == BATCH {
                 let len = payload_len(&request).ok_or(ServeError::Refused)?;
-                let mut body = vec![0; len];
+                body.resize(len, 0);
                 stream.read_exact(&mut body)?;
                 voter.handle_batch(&request, &body)
             } else {

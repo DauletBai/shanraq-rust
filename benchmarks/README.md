@@ -93,3 +93,21 @@ python3 benchmarks/cluster.py --pipeline --rounds 5 > pipeline-2.json
 Each timed round contains 4,096 synthetic payments in 32 windows of 128. Cold begins immediately after election. Warm adds two untimed windows. All cases use three parallel mTLS lanes, reusable connections, identical journals and receipt checks. Compare the original submit_batch barrier with submit_ready at the same cap (32 or 64) to isolate pipelining. The adaptive case changes the cap with ready demand. In mixed cases the writer receives successive bursts of 1, 15, 32 and 80 commands per window. Compare those two rows only with each other. The fixed mixed policy takes six exchanges per voter per window and adaptive takes five.
 
 Throughput counts payments. Latency includes command construction through verification of all receipts in a window, excluding arrival times. Compute nearest-rank p95 and p99 within each round (p99 is the maximum of 32 windows). Report medians of rates and percentiles across all ten rounds with full rate ranges. Preserve every sample and the exchange counts. The driver checks every voter acknowledgement, the journal chains, balances, a 16-command link gap and a rotating-majority retry. Only the measured windows count toward throughput. This single-machine test does not predict multi-host performance.
+
+## Consensus I/O
+
+Follow the [three-voter prerequisites](#three-voter-replication). Run on a single machine with unchanged power settings.
+
+```sh
+python3 benchmarks/cluster.py --io --smoke
+python3 benchmarks/cluster.py --io --rounds 5 > io-1.json
+python3 benchmarks/cluster.py --io --rounds 5 > io-2.json
+```
+
+The [pipeline timing rules](#pipelined-consensus) apply. Every window has 128 ready payments. Each round times 32 windows after zero or two untimed windows. A fresh coordinator and three voters share one filesystem, use separate journals and reuse authenticated loopback connections. Every measured command must settle in order. The harness verifies all replies, balances, chain links, IDs and the rotated-majority retry. Cases reverse order on alternating rounds.
+
+Compare rows with equal caps. The barrier control calls `submit_batch` for each chunk. The default pipeline and paced pipeline both call `submit_ready` once per window, with at most four rounds or one outstanding round respectively. At 64 only two rounds fit. At 128 one round suffices so only the barrier and paced APIs are shown. The paced policy changes scheduling, never the number of syncs per measured payment group.
+
+The separate catch-up timer measures a gap of 16 commands after throughput timing. Barrier and default pipeline cases use single-slot repair. Paced cases use grouped repair. The harness checks the target received one probe, two prefix reads and either 16 write replies or one. Each case reports its own configured cap, depth and repair write count. Compare each metric separately. Both repair APIs are available independently of scheduling.
+
+Combine the two arrays. Report the median and range of all ten rates per case and temperature, plus medians of round p95, p99 and catch-up time. Each p99 is the slowest window of its round. Preserve raw samples, source digest and power readings. The comparison isolates choices within this build on one host. It cannot establish fault isolation or throughput on separate hosts.
