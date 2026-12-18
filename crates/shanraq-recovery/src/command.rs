@@ -30,7 +30,7 @@ pub enum Outcome {
 impl<'a> Command<'a> {
     // Encode only validated identifiers. In particular a retry with an overlong
     // or ambiguous ID must not get truncated to a previously accepted one.
-    fn encode(&self) -> Result<Record, Error> {
+    pub(super) fn encode(&self) -> Result<Record, Error> {
         let mut buf = [0; SIZE];
         let mut put = |offset: usize, id: &str| -> Result<(), Error> {
             Id::new(id).map_err(|_| Error::InvalidId)?;

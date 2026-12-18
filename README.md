@@ -66,13 +66,13 @@ Bank A opens with USD 100.00. A normal payment of USD 300.00 and an urgent payme
 
 ## Financial performance
 
-Run `python3 benchmarks/run.py --rounds 9` on macOS or Linux to measure seven local workloads in fresh and warmed processes. The [benchmark guide](benchmarks/README.md) defines each operation, how to reproduce the measurements and what peak memory includes. The [published results](https://shanraq.com/rust#benchmarks) separate in-memory postings, synchronous writes and recovery.
+Run `python3 benchmarks/run.py --rounds 9` on macOS or Linux to measure seven local workloads in fresh and warmed processes. The [benchmark guide](benchmarks/README.md) defines each operation, how to reproduce the measurements and what peak memory includes. The [published results](https://shanraq.com/rust/benchmarks) separate in-memory postings, synchronous writes and recovery.
 
 ### Durable RTGS group commit
 
 The [recovery adapter](crates/shanraq-recovery/README.md#group-commit) accepts independent commands in groups of up to 128. Its single writer shares the two data syncs and the commit log sync. Each instruction keeps its own result. A failed call may leave a committed prefix. Reconcile against the witness before retrying.
 
-Use `python3 benchmarks/run.py --groups --rounds 5` to compare ready bursts of 1, 8, 32 and 128 synthetic payments. Latency includes waiting for the full group acknowledgement. See [results and limits](https://shanraq.com/rust#group-commit).
+Use `python3 benchmarks/run.py --groups --rounds 5` to compare ready bursts of 1, 8, 32 and 128 synthetic payments. Latency includes waiting for the full group acknowledgement. See [results and limits](https://shanraq.com/rust/benchmarks#group-commit).
 
 ## High availability and disaster recovery drill
 
@@ -136,6 +136,18 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 ```sh
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
+
+## Distributed RTGS drill
+
+Run three local voting processes with a separate append-only file for each. The example uses only loopback TCP. Use a new private directory and fictional balances.
+
+```sh
+cargo run --offline --locked -p shanraq-recovery --example quorum -- "$(mktemp -d)"
+```
+
+The first payment moves USD 20 from A to B. With one voter stopped, the new coordinator recovers the payment and replays the same ID without a second debit. The next payment of USD 5 loses quorum. After restarting both stopped processes, the example reconciles exactly two postings and USD 75 in each account.
+
+Read the [protocol and failure assumptions](crates/shanraq-recovery/CONSENSUS.md) before experimenting. The local group benchmarks measure a different storage path.
 
 ## Access and audit
 

@@ -1,6 +1,7 @@
 //! Synchronously mirrored local RTGS commands for synthetic business days.
-//! One stable witness per book. No network consensus or automatic election.
+//! The optional consensus module uses three voters instead of a shared witness.
 mod command;
+pub mod consensus;
 mod group;
 mod storage;
 pub use group::{MAX_GROUP, Submission};

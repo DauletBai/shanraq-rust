@@ -13,7 +13,7 @@ pub struct Files<'a> {
     pub standby: &'a Path,
 }
 
-fn writer(path: &Path, create: bool) -> Result<File, Error> {
+pub(super) fn writer(path: &Path, create: bool) -> Result<File, Error> {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -37,7 +37,7 @@ fn reader(path: &Path) -> Result<File, Error> {
     Ok(file)
 }
 
-fn sync(file: &File, _path: &Path) -> io::Result<()> {
+pub(super) fn sync(file: &File, _path: &Path) -> io::Result<()> {
     file.sync_all()?;
     #[cfg(unix)]
     {

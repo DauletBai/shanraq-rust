@@ -1,0 +1,318 @@
+//! Fixed-membership, crash-fault consensus for a synthetic settlement day.
+//! A successful campaign fences older writers and re-proposes the highest
+//! accepted value for each slot before taking new commands. See README for
+//! the trusted transport, durable storage and single-book assumptions.
+use super::*;
+use std::io::{Read, Seek, Write};
+
+const PREPARE: u8 = 1;
+const READ: u8 = 2;
+const ACCEPT: u8 = 3;
+const BODY: usize = 50;
+const EMPTY: Record = [0; command::SIZE];
+/// Fixed frames: operation, voter, book digest, ballot, slot and command.
+pub type Request = [u8; BODY + command::SIZE];
+/// Request fingerprint, numeric result and optional command.
+pub type Reply = [u8; 40 + command::SIZE];
+type Vote = (u64, Record);
+type Digest32 = [u8; 32];
+
+/// Return None for timeout, refusal or disconnect. Implementations must
+/// route to independently provisioned voters 0, 1 and 2 on a trusted link.
+pub trait Transport {
+    fn exchange(&mut self, voter: u8, request: &Request) -> Option<Reply>;
+}
+
+#[derive(Debug)]
+pub enum Fault {
+    Storage(Error),
+    NoQuorum,
+    UnknownOutcome,
+    Inconsistent,
+}
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(e) => e.fmt(f),
+            Self::NoQuorum => f.write_str("no voting majority in this ballot"),
+            Self::UnknownOutcome => f.write_str("outcome unknown, recover with a higher ballot"),
+            Self::Inconsistent => f.write_str("inconsistent consensus history"),
+        }
+    }
+}
+impl std::error::Error for Fault {}
+impl From<Error> for Fault {
+    fn from(e: Error) -> Self {
+        Self::Storage(e)
+    }
+}
+
+fn number(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().unwrap())
+}
+fn tag(seed: Digest32, id: u8) -> Digest32 {
+    Sha256::new()
+        .chain_update(b"shanraq-vote-v1")
+        .chain_update(seed)
+        .chain_update([id])
+        .finalize()
+        .into()
+}
+fn chain(prev: Digest32, request: &Request) -> Digest32 {
+    Sha256::new()
+        .chain_update(prev)
+        .chain_update(request)
+        .finalize()
+        .into()
+}
+
+/// A voter has no authority to settle on its own. Never initialize a new
+/// journal in place of a missing voter. Reopen only its original log.
+pub struct Voter {
+    file: File,
+    id: u8,
+    seed: Digest32,
+    ballot: u64,
+    votes: Vec<Vote>,
+    head: Digest32,
+    disabled: bool,
+}
+
+impl Voter {
+    pub fn create(book: Book<'_>, id: u8, path: &Path) -> Result<Self, Error> {
+        Self::load(book, id, path, true)
+    }
+    pub fn open(book: Book<'_>, id: u8, path: &Path) -> Result<Self, Error> {
+        Self::load(book, id, path, false)
+    }
+    fn load(book: Book<'_>, id: u8, path: &Path, create: bool) -> Result<Self, Error> {
+        if id >= 3 {
+            return Err(Error::InvalidId);
+        }
+        let seed = book.initial()?.1.digest;
+        let mut file = storage::writer(path, create)?;
+        let head = tag(seed, id);
+        if create {
+            file.write_all(&head)?;
+            storage::sync(&file, path)?;
+        }
+        file.rewind()?;
+        let mut header = [0; 32];
+        file.read_exact(&mut header)?;
+        if header != head {
+            return Err(Error::InvalidData);
+        }
+        let mut node = Self {
+            file,
+            id,
+            seed,
+            ballot: 0,
+            votes: Vec::new(),
+            head,
+            disabled: false,
+        };
+        let mut frame = [0; BODY + command::SIZE];
+        while node.file.read(&mut frame[..1])? != 0 {
+            node.file.read_exact(&mut frame[1..])?;
+            node.file.read_exact(&mut header)?;
+            if header != chain(node.head, &frame)
+                || frame[0] == READ
+                || node.step(&frame, true)?.is_none()
+            {
+                return Err(Error::InvalidData);
+            }
+            node.head = header;
+        }
+        Ok(node)
+    }
+    /// A refused request produces no vote. An I/O failure disables this instance.
+    pub fn handle(&mut self, request: &Request) -> Result<Option<Reply>, Error> {
+        self.step(request, false)
+    }
+    fn step(&mut self, r: &Request, replay: bool) -> Result<Option<Reply>, Error> {
+        if self.disabled {
+            return Err(Error::RecoveryRequired);
+        }
+        if r[1] != self.id || r[2..34] != self.seed {
+            return Ok(None);
+        }
+        let ballot = number(&r[34..42]);
+        let Ok(slot) = usize::try_from(number(&r[42..BODY])) else {
+            return Ok(None);
+        };
+        let value: Record = r[BODY..].try_into().unwrap();
+        if ballot == 0 {
+            return Ok(None);
+        }
+        let (num, body) = match r[0] {
+            PREPARE if slot == 0 && value == EMPTY && ballot > self.ballot => {
+                (self.votes.len() as u64, EMPTY)
+            }
+            READ if self.ballot == ballot && value == EMPTY => {
+                self.votes.get(slot).copied().unwrap_or((0, EMPTY))
+            }
+            ACCEPT if self.ballot == ballot && slot <= self.votes.len() => {
+                if self.votes.get(slot).is_some_and(|v| v.0 >= ballot)
+                    || !matches!(Command::decode(&value).and_then(|c|c.encode()), Ok(v) if v==value)
+                {
+                    return Ok(None);
+                }
+                (ballot, EMPTY)
+            }
+            _ => return Ok(None),
+        };
+        if r[0] != READ {
+            self.disabled = true;
+            if !replay {
+                let digest = chain(self.head, r);
+                self.file.write_all(r)?;
+                self.file.write_all(&digest)?;
+                self.file.sync_all()?;
+                self.head = digest;
+            }
+            if r[0] == PREPARE {
+                self.ballot = ballot
+            } else if slot == self.votes.len() {
+                self.votes.push((ballot, value))
+            } else {
+                self.votes[slot] = (ballot, value)
+            }
+            self.disabled = false;
+        }
+        let mut reply = [0; 40 + command::SIZE];
+        reply[32..40].copy_from_slice(&num.to_be_bytes());
+        reply[40..].copy_from_slice(&body);
+        let digest = Sha256::new()
+            .chain_update(r)
+            .chain_update(&reply[32..])
+            .finalize();
+        reply[..32].copy_from_slice(&digest);
+        Ok(Some(reply))
+    }
+}
+
+/// One coordinator for a fixed ballot. Never clone or reuse its ballot.
+/// Reads describe a local decided prefix, which can lag a newer coordinator.
+pub struct Coordinator {
+    seed: Digest32,
+    ballot: u64,
+    active: [bool; 3],
+    next: u64,
+    day: Day,
+}
+
+impl Coordinator {
+    /// Supply a fresh, strictly increasing ballot. Promises cover all slots.
+    /// Even a partially accepted tail may be chosen during recovery.
+    pub fn campaign(book: Book<'_>, ballot: u64, net: &mut impl Transport) -> Result<Self, Fault> {
+        let (day, checkpoint) = book.initial()?;
+        let mut leader = Self {
+            day,
+            seed: checkpoint.digest,
+            ballot,
+            active: [true; 3],
+            next: 0,
+        };
+        let promises = leader.round(net, PREPARE, &EMPTY)?;
+        let end = promises.iter().map(|v| v.0).max().unwrap();
+        while leader.next < end {
+            let votes = leader.round(net, READ, &EMPTY)?;
+            let &(term, value) = votes.iter().max_by_key(|v| v.0).unwrap();
+            if term == 0 || term >= ballot || votes.iter().any(|&(t, v)| t == term && v != value) {
+                return Err(Fault::Inconsistent);
+            }
+            let _decision = leader.choose(net, &value)?;
+        }
+        Ok(leader)
+    }
+
+    /// Outer errors are protocol failures. Inner errors are ordered business
+    /// rejections. Replaying the same ID never creates a second posting.
+    pub fn submit(
+        &mut self,
+        net: &mut impl Transport,
+        command: Command<'_>,
+    ) -> Result<Result<Outcome, Error>, Fault> {
+        let value = match command.encode() {
+            Ok(value) => value,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.choose(net, &value)
+    }
+    pub fn day(&self) -> &Day {
+        &self.day
+    }
+    pub fn decided(&self) -> u64 {
+        self.next
+    }
+
+    fn choose(
+        &mut self,
+        net: &mut impl Transport,
+        value: &Record,
+    ) -> Result<Result<Outcome, Error>, Fault> {
+        let cmd = Command::decode(value)?;
+        self.round(net, ACCEPT, value)?;
+        self.next += 1;
+        match cmd.apply(&mut self.day) {
+            Ok((outcome, _)) => Ok(Ok(outcome)),
+            Err(Error::Business(shanraq_rtgs::Error::Reconciliation)) => {
+                self.active = [false; 3];
+                Err(Fault::Inconsistent)
+            }
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    // Only original promises may vote. A failed voter stays out until a
+    // fresh campaign replays all slots, preventing holes and double counts.
+    fn round(
+        &mut self,
+        net: &mut impl Transport,
+        kind: u8,
+        value: &Record,
+    ) -> Result<Vec<Vote>, Fault> {
+        let mut req = [0; BODY + command::SIZE];
+        req[0] = kind;
+        req[2..34].copy_from_slice(&self.seed);
+        req[34..42].copy_from_slice(&self.ballot.to_be_bytes());
+        req[42..BODY].copy_from_slice(&self.next.to_be_bytes());
+        req[BODY..].copy_from_slice(value);
+        let mut votes = Vec::with_capacity(3);
+        for (id, active) in self.active.iter_mut().enumerate() {
+            if !*active {
+                continue;
+            }
+            *active = false;
+            req[1] = id as u8;
+            let Some(reply) = net.exchange(req[1], &req) else {
+                continue;
+            };
+            let expected = Sha256::new()
+                .chain_update(req)
+                .chain_update(&reply[32..])
+                .finalize();
+            if reply[..32] != expected[..] {
+                continue;
+            }
+            let num = number(&reply[32..40]);
+            if kind == ACCEPT && num != self.ballot {
+                continue;
+            }
+            votes.push((num, reply[40..].try_into().unwrap()));
+            *active = true;
+        }
+        if votes.len() < 2 {
+            self.active = [false; 3];
+            return Err(if kind == ACCEPT {
+                Fault::UnknownOutcome
+            } else {
+                Fault::NoQuorum
+            });
+        }
+        Ok(votes)
+    }
+}
+
+#[cfg(test)]
+mod tests;
