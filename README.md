@@ -137,6 +137,10 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
+## Three-voter replication
+
+Run `python3 benchmarks/cluster.py --smoke` with the prerequisites below. The [cluster benchmark](benchmarks/README.md#three-voter-replication) compares fresh and reused mutual TLS connections over loopback. It isolates a voter for 16 payments, [copies the missing commands](crates/shanraq-recovery/CONSENSUS.md#returning-voters) and checks that the repaired voter can join a different majority. Only the original intact journals are eligible. The benchmark uses four local processes and synthetic balances.
+
 ## Automatic failover over mutual TLS
 
 Run this from the repository root after `cargo fetch --locked`. Use macOS or Linux, Python 3.9+ with TLS 1.3, a C toolchain and OpenSSL 3 on PATH.

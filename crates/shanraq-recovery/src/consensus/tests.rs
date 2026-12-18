@@ -314,3 +314,149 @@ fn election_rejects_invalid_settings_and_ballot_exhaustion() {
     ));
     assert_eq!(c.ballot(), None);
 }
+
+#[test]
+fn missed_slots_restart_and_change_of_majority() {
+    let mut net = Cluster::new("suffix");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    leader.submit(&mut net, pay("a", 5)).unwrap().unwrap();
+    net.online = 3;
+    leader.submit(&mut net, pay("b", 10)).unwrap().unwrap();
+    assert!(leader.submit(&mut net, pay("a", 7)).unwrap().is_err());
+    assert!(matches!(
+        leader.catch_up(&mut net, 2),
+        Err(Fault::Unavailable)
+    ));
+    net.restart();
+    net.online = 7;
+    assert_eq!(leader.catch_up(&mut net, 2).unwrap(), 2);
+    assert_eq!(leader.catch_up(&mut net, 2).unwrap(), 0);
+    assert!(leader.catch_up(&mut net, 3).is_err());
+    assert_eq!(net.nodes[2].votes, net.nodes[0].votes);
+    net.online = 5;
+    leader.submit(&mut net, pay("c", 15)).unwrap().unwrap();
+    net.restart();
+    net.online = 6;
+    let next = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    assert_eq!(next.decided(), 4);
+    assert_eq!(next.day().journal(), leader.day().journal());
+    assert_eq!(next.day().journal().len(), 3);
+}
+
+#[test]
+fn resumed_repair_after_lost_accept_reply() {
+    struct DropAck(Cluster);
+    impl Transport for DropAck {
+        fn exchange(&mut self, id: u8, r: &Request) -> Option<Reply> {
+            let reply = self.0.exchange(id, r);
+            if id == 2 && r[0] == ACCEPT {
+                None
+            } else {
+                reply
+            }
+        }
+    }
+    let mut net = DropAck(Cluster::new("retry-repair"));
+    net.0.online = 3;
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    for id in ["a", "b"] {
+        leader.submit(&mut net, pay(id, 1)).unwrap().unwrap();
+    }
+    net.0.online = 7;
+    assert!(matches!(
+        leader.catch_up(&mut net, 2),
+        Err(Fault::Unavailable)
+    ));
+    assert!(!leader.active[2]);
+    assert_eq!(net.0.nodes[2].votes.len(), 1);
+    net.0.restart();
+    assert_eq!(leader.catch_up(&mut net.0, 2).unwrap(), 1);
+    assert_eq!(net.0.nodes[2].votes, net.0.nodes[1].votes);
+}
+
+#[test]
+fn divergent_minority_requires_higher_campaign() {
+    let mut net = Cluster::new("divergent");
+    let mut old = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    net.online = 4;
+    assert!(matches!(
+        old.submit(&mut net, pay("x", 3)),
+        Err(Fault::UnknownOutcome)
+    ));
+    net.online = 3;
+    let mut leader = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    net.online = 7;
+    assert!(matches!(
+        leader.catch_up(&mut net, 2),
+        Err(Fault::Inconsistent)
+    ));
+    leader.submit(&mut net, pay("y", 4)).unwrap().unwrap();
+    assert!(matches!(
+        leader.catch_up(&mut net, 2),
+        Err(Fault::Inconsistent)
+    ));
+    assert!(!leader.active[2]);
+    let next = Coordinator::campaign(BOOK, 12, &mut net).unwrap();
+    assert_eq!(leader.day().journal(), next.day().journal());
+    assert!(matches!(leader.catch_up(&mut net, 2), Err(Fault::NoQuorum)));
+    assert!(matches!(old.catch_up(&mut net, 2), Err(Fault::NoQuorum)));
+}
+
+#[test]
+fn election_repair_loses_original_quorum_during_copy() {
+    use std::time::{Duration, Instant};
+    struct Cut(Cluster);
+    impl Transport for Cut {
+        fn exchange(&mut self, id: u8, r: &Request) -> Option<Reply> {
+            let reply = self.0.exchange(id, r);
+            if id == 2 && r[0] == ACCEPT {
+                self.0.online = 5;
+            }
+            reply
+        }
+    }
+    let mut net = Cut(Cluster::new("repair-fence"));
+    let now = Instant::now();
+    let mut election = Election::new(BOOK, 0, Duration::from_secs(1), now).unwrap();
+    net.0.online = 3;
+    assert!(
+        election
+            .tick(now + Duration::from_secs(2), &mut net)
+            .unwrap()
+    );
+    election.submit(&mut net, pay("one", 1)).unwrap().unwrap();
+    net.0.online = 7;
+    assert!(matches!(
+        election.catch_up(&mut net, 2),
+        Err(Fault::NoQuorum)
+    ));
+    assert!(election.ballot().is_none());
+}
+
+#[test]
+fn lost_reply_needs_no_rewrite_and_a_higher_promise_is_preserved() {
+    let mut net = Cluster::new("ack-prefix");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    net.replies = 3;
+    leader.submit(&mut net, pay("a", 7)).unwrap().unwrap();
+    let digest = net.nodes[2].head;
+    net.replies = 7;
+    assert_eq!(leader.catch_up(&mut net, 2).unwrap(), 0);
+    assert_eq!(net.nodes[2].head, digest);
+    assert!(leader.active[2]);
+    net.online = 3;
+    leader.submit(&mut net, pay("b", 9)).unwrap().unwrap();
+    net.online = 4;
+    assert!(matches!(
+        Coordinator::campaign(BOOK, 8, &mut net),
+        Err(Fault::NoQuorum)
+    ));
+    net.online = 7;
+    assert!(matches!(
+        leader.catch_up(&mut net, 2),
+        Err(Fault::Inconsistent)
+    ));
+    assert_eq!(net.nodes[2].ballot, 8);
+    assert_eq!(net.nodes[2].votes.len(), 1);
+    assert!(!leader.active[2]);
+}

@@ -33,3 +33,5 @@ jobs:
         run: python3 benchmarks/run.py --smoke > "$RUNNER_TEMP/financial-smoke.json"
       - name: Check durable group sizes and replay
         run: python3 benchmarks/run.py --groups --smoke > "$RUNNER_TEMP/groups-smoke.json"
+      - name: Check three-voter replication and suffix recovery
+        run: python3 benchmarks/cluster.py --smoke > "$RUNNER_TEMP/cluster-smoke.json"

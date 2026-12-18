@@ -6,10 +6,12 @@ use super::*;
 use std::io::{Read, Seek, Write};
 
 mod election;
+mod replication;
 pub use election::Election;
 #[cfg(feature = "mtls")]
 pub mod mtls;
 
+const PREFIX: u8 = 6;
 const PROBE: u8 = 4;
 const HEARTBEAT: u8 = 5;
 const PREPARE: u8 = 1;
@@ -33,6 +35,7 @@ pub trait Transport {
 #[derive(Debug)]
 pub enum Fault {
     Storage(Error),
+    Unavailable,
     NoQuorum,
     UnknownOutcome,
     Inconsistent,
@@ -41,6 +44,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(e) => e.fmt(f),
+            Self::Unavailable => f.write_str("replication peer unavailable"),
             Self::NoQuorum => f.write_str("no voting majority in this ballot"),
             Self::UnknownOutcome => f.write_str("outcome unknown, recover with a higher ballot"),
             Self::Inconsistent => f.write_str("inconsistent consensus history"),
@@ -159,6 +163,7 @@ impl Voter {
                 observation[..8].copy_from_slice(&self.activity.to_be_bytes());
                 (self.ballot, observation)
             }
+            PREFIX if !replay && self.ballot == ballot && value == EMPTY => self.prefix(slot),
             HEARTBEAT if !replay && self.ballot == ballot && value == EMPTY => (ballot, EMPTY),
             PREPARE if slot == 0 && value == EMPTY && ballot > self.ballot => {
                 (self.votes.len() as u64, EMPTY)
@@ -282,20 +287,24 @@ impl Coordinator {
         }
     }
 
-    // Only original promises may vote. A failed voter stays out until a
-    // fresh campaign replays all slots, preventing holes and double counts.
+    fn frame(&self, kind: u8, slot: u64, value: &Record) -> Request {
+        let mut req = [0; BODY + command::SIZE];
+        req[0] = kind;
+        req[2..34].copy_from_slice(&self.seed);
+        req[34..42].copy_from_slice(&self.ballot.to_be_bytes());
+        req[42..BODY].copy_from_slice(&slot.to_be_bytes());
+        req[BODY..].copy_from_slice(value);
+        req
+    }
+
+    // Only campaign members and fully verified returning voters may vote.
     fn round(
         &mut self,
         net: &mut impl Transport,
         kind: u8,
         value: &Record,
     ) -> Result<Vec<Vote>, Fault> {
-        let mut req = [0; BODY + command::SIZE];
-        req[0] = kind;
-        req[2..34].copy_from_slice(&self.seed);
-        req[34..42].copy_from_slice(&self.ballot.to_be_bytes());
-        req[42..BODY].copy_from_slice(&self.next.to_be_bytes());
-        req[BODY..].copy_from_slice(value);
+        let mut req = self.frame(kind, self.next, value);
         let mut votes = Vec::with_capacity(3);
         for (id, active) in self.active.iter_mut().enumerate() {
             if !*active {

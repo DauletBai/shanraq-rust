@@ -1,4 +1,6 @@
 //! Child roles for the private, single-host automatic failover drill.
+#[path = "automatic/cluster.rs"]
+mod cluster;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use shanraq_core::{Currency::Usd, Money};
 use shanraq_ledger::Transfer;
@@ -57,16 +59,24 @@ fn main() -> Result<()> {
         let endpoint = Endpoint::new(local, peers("candidate")?, TIMEOUT)?;
         let filename = format!("{name}.journal");
         let path = Path::new(&filename);
-        let mut voter = match args.next().as_deref() {
-            Some("new") => Voter::create(BOOK, id, path)?,
-            Some("restart") => Voter::open(BOOK, id, path)?,
+        let action = args.next();
+        let mode = args.next();
+        let book = if mode.is_some() { cluster::BOOK } else { BOOK };
+        let mut voter = match action.as_deref() {
+            Some("new") => Voter::create(book, id, path)?,
+            Some("restart") => Voter::open(book, id, path)?,
             _ => return Err("specify new or restart".into()),
         };
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         println!("{}", listener.local_addr()?);
         io::stdout().flush()?;
         for conn in listener.incoming() {
-            match endpoint.serve_one(&mut voter, conn?) {
+            let result = match mode.as_deref() {
+                Some("reuse") => endpoint.serve_session(&mut voter, conn?),
+                None | Some("fresh") => endpoint.serve_one(&mut voter, conn?),
+                _ => return Err("unknown transport".into()),
+            };
+            match result {
                 Err(ServeError::Storage(e)) => return Err(e.into()),
                 Ok(()) | Err(ServeError::Peer(_) | ServeError::Refused) => {}
             }
@@ -86,6 +96,17 @@ fn main() -> Result<()> {
         [address()?, address()?, address()?],
         TIMEOUT,
     )?;
+    if let Some(mode) = args.next() {
+        if id != 0 {
+            return Err("benchmark needs candidate zero".into());
+        }
+        return cluster::run(
+            net,
+            &mode,
+            args.next().ok_or("missing warmup")?.parse()?,
+            args.next().ok_or("missing count")?.parse()?,
+        );
+    }
     let mut election = Election::new(BOOK, id, Duration::from_millis(650), Instant::now())?;
     let mut leading = false;
     loop {

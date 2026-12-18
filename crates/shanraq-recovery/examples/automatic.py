@@ -13,9 +13,11 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def build():
+def build(release=False):
     cmd = ["cargo", "build", "--offline", "--locked", "-p", "shanraq-recovery",
            "--features", "mtls", "--example", "automatic", "--message-format=json"]
+    if release:
+        cmd.extend(["--release", "-j", "2"])
     out = subprocess.check_output(cmd, cwd=ROOT, text=True)
     return next(item["executable"] for item in map(json.loads, out.splitlines())
                 if item.get("executable") and item["target"]["name"] == "automatic")
@@ -45,14 +47,14 @@ def credentials(folder):
     (folder / "ca.key").unlink()
 
 
-def check_access(folder, address):
-    seed = hashlib.sha256(b"shanraq-rtgs-v1\0private-drill\0" + (16).to_bytes(8, "big")
+def check_access(folder, address, session=False):
+    seed = hashlib.sha256(b"shanraq-rtgs-v1\0" + (b"cluster-benchmark\0" if session else b"private-drill\0") + (2048 if session else 16).to_bytes(8, "big")
                           + b"A\0USD" + (10000).to_bytes(8, "big")
                           + b"B\0USD" + (5000).to_bytes(8, "big")).digest()
     probe = bytes([4, 0]) + seed + bytes(220)
     wrong_owner = bytes([1, 0]) + seed + (5).to_bytes(8, "big") + bytes(212)
 
-    def request(name, data):
+    def request(name, data, followup=None):
         ctx = ssl.create_default_context(cafile=str(folder / "ca.pem"))
         ctx.set_alpn_protocols(["shanraq-rtgs/1"])
         if name:
@@ -62,10 +64,19 @@ def check_access(folder, address):
                 with ctx.wrap_socket(s, server_hostname="voter-0.shanraq.test") as conn:
                     assert conn.version() == "TLSv1.3"
                     conn.sendall(data)
-                    return conn.recv(244)
+                    reply = conn.recv(244)
+                    if followup:
+                        assert len(reply) == 244
+                        conn.sendall(followup)
+                        return conn.recv(244)
+                    return reply
             except (ssl.SSLError, ConnectionError):
                 return b""
 
+    if session:
+        assert request("candidate-0", probe, probe)
+        assert not request("candidate-0", probe, wrong_owner)
+        return
     assert request("candidate-0", probe)
     assert not request(None, probe)
     assert not request("outsider", probe)
@@ -112,6 +123,10 @@ def exercise(exe, folder):
         return int(parts[1])
 
     try:
+        persistent = spawn("voter", 0, "new", "reuse")
+        check_access(folder, line(persistent), session=True)
+        stop(persistent)
+        (folder / "voter-0.journal").unlink()
         voters = [spawn("voter", i, "new") for i in range(3)]
         addresses = list(map(line, voters))
         check_access(folder, addresses[0])

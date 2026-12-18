@@ -43,3 +43,23 @@ Each round times 512 distinct funded payments at a fixed cap of 1, 8, 32 or 128.
 Each receipt latency starts before constructing its instruction and ends when the driver checks the reply. It includes queue, sync and reply costs. The request rate counts payments, never groups. File creation and final verification are outside timing. After reopening both copies against the checkpoint, the worker reconciles balances and resubmits every ID to verify stable sequences and an unchanged checkpoint.
 
 At 128 payments per burst there are only four independent sync cycles per timed round. Their latencies are highly correlated. Treat percentiles as descriptions of these bursts. Sparse arrivals, sustained traffic, independent concurrent clients, cross-host replication and hardware power failure require separate experiments.
+
+## Three-voter replication
+
+Use macOS or Linux, Python 3.9+ with TLS 1.3, a C compiler and OpenSSL 3 on PATH. Fetch locked crates once. From the repository root run these commands with no competing builds.
+
+```sh
+python3 benchmarks/cluster.py --smoke
+python3 benchmarks/cluster.py --rounds 5 > first.json
+python3 benchmarks/cluster.py --rounds 5 > repeat.json
+```
+
+Each round starts a new coordinator and three voter processes on one host. They use separate journals on the same filesystem and disposable identities. Each voter syncs its own acceptance before replying. The driver requires all three replies for each measured payment, even though two suffice for consensus. The client submits one funded USD 0.01 transfer at a time and verifies the receipt sequence. Unexpected transport failures or incorrect results abort the series.
+
+Compare a new TLS 1.3 connection per exchange with up to 256 exchanges per authenticated connection to each voter. Both use the same certificate checks, protocol, disk sync and serial order. Case order reverses every round. The timed window contains 256 payments including command construction and receipt checks. Cold starts after the initial campaign with zero warm-up payments. Warm first posts 32 untimed payments. Process launch, key generation and initial campaign are outside the window. Campaign time is recorded separately. OS caches remain intact. The reusable connection can already be open after the campaign.
+
+After timing, isolate voter 2 at the transport boundary for 16 new payments. Time only the explicit catch-up call, including digest checks, disk sync and quorum checks. Then isolate voter 0. The remaining two voters must acknowledge a new payment and an identical retry, without duplicating a posting. Verify closing balances, posting counts and all three log lengths. This is a simulated link interruption, with all processes still running.
+
+The output is a single-element JSON array. Combine both arrays and group by transport and mode. Use the median and full range of round rates. Compute nearest-rank p95 and p99 within each round, then take each column's median across rounds. Each p99 is the third slowest of 256 samples. The repair column is the median duration for the entire gap. Preserve raw samples and power readings. The smoke run checks correctness only.
+
+These results describe serial loopback traffic with synthetic data. They do not measure independent disks, cross-host latency, saturation, failover time or production capacity. See the [protocol and assumptions](../crates/shanraq-recovery/CONSENSUS.md#returning-voters).

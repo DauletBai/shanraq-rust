@@ -12,7 +12,7 @@ pub struct Election<'a> {
     quiet_since: Instant,
     observations: [Option<(u64, u64)>; 3],
     highest: u64,
-    leader: Option<Coordinator>,
+    pub(super) leader: Option<Coordinator>,
 }
 
 impl<'a> Election<'a> {

@@ -1,4 +1,4 @@
-//! TLS 1.3 with a private CA, fixed peer certificates and one frame per connection.
+//! TLS 1.3 with a private CA, fixed peer certificates and bounded optional connection reuse.
 use super::*;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, Stream,
@@ -42,6 +42,13 @@ fn roots(ca: Certificate, peers: &[Certificate; 3]) -> Setup<RootCertStore> {
 
 // Bound the entire handshake and frame, even on partial reads.
 struct Socket(TcpStream, Instant);
+
+const SESSION_FRAMES: usize = 256;
+struct Channel {
+    tls: ClientConnection,
+    socket: Socket,
+    remaining: usize,
+}
 impl Socket {
     fn remaining(&self) -> io::Result<Duration> {
         self.1
@@ -75,6 +82,8 @@ fn deadline(timeout: Duration) -> io::Result<Instant> {
 /// The address locates a voter. Its DNS name and pinned leaf identify it.
 pub struct Network {
     config: Arc<ClientConfig>,
+    channels: [Option<Channel>; 3],
+    reuse: bool,
     addresses: [SocketAddr; 3],
     voters: [Certificate; 3],
     timeout: Duration,
@@ -96,14 +105,21 @@ impl Network {
         config.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
             config: config.into(),
+            channels: std::array::from_fn(|_| None),
+            reuse: false,
             addresses,
             voters,
             timeout,
         })
     }
 
-    fn call(&self, id: usize, request: &Request) -> Setup<Reply> {
-        let end = deadline(self.timeout)?;
+    /// Pair with Endpoint::serve_session on dedicated single-writer links.
+    pub fn with_reuse(mut self) -> Self {
+        self.reuse = true;
+        self
+    }
+
+    fn connect(&self, id: usize, end: Instant) -> Setup<Channel> {
         let stream = TcpStream::connect_timeout(&self.addresses[id], self.timeout)?;
         let mut socket = Socket(stream, end);
         let name = ServerName::try_from(format!("voter-{id}.shanraq.test"))?;
@@ -116,11 +132,30 @@ impl Network {
         {
             return Err("wrong voter identity or protocol".into());
         }
-        let mut stream = Stream::new(&mut tls, &mut socket);
+        Ok(Channel {
+            tls,
+            socket,
+            remaining: SESSION_FRAMES,
+        })
+    }
+
+    fn call(&mut self, id: usize, request: &Request) -> Setup<Reply> {
+        let end = deadline(self.timeout)?;
+        // Take before I/O. A broken stream or an ambiguous write is never retried.
+        let mut channel = match self.channels[id].take() {
+            Some(existing) => existing,
+            None => self.connect(id, end)?,
+        };
+        channel.socket.1 = end;
+        let mut stream = Stream::new(&mut channel.tls, &mut channel.socket);
         stream.write_all(request)?;
         stream.flush()?;
         let mut reply: Reply = [0; 40 + command::SIZE];
         stream.read_exact(&mut reply)?;
+        channel.remaining -= 1;
+        if self.reuse && channel.remaining > 0 && verify(request, &reply).is_some() {
+            self.channels[id] = Some(channel);
+        }
         Ok(reply)
     }
 }
@@ -163,6 +198,16 @@ impl Endpoint {
 
     /// Peer failures affect this connection only. Stop the voter on storage errors.
     pub fn serve_one(&self, voter: &mut Voter, stream: TcpStream) -> Result<(), ServeError> {
+        self.serve(voter, stream, 1)
+    }
+
+    /// Dedicated connection only. A serial listener cannot process competing
+    /// candidates until this returns. Use serve_one for the failover drill.
+    pub fn serve_session(&self, voter: &mut Voter, stream: TcpStream) -> Result<(), ServeError> {
+        self.serve(voter, stream, SESSION_FRAMES)
+    }
+
+    fn serve(&self, voter: &mut Voter, stream: TcpStream, frames: usize) -> Result<(), ServeError> {
         let mut socket = Socket(stream, deadline(self.timeout)?);
         let mut tls = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
         while tls.is_handshaking() {
@@ -178,18 +223,23 @@ impl Endpoint {
         if tls.alpn_protocol() != Some(PROTOCOL) {
             return Err(ServeError::Refused);
         }
-        let mut stream = Stream::new(&mut tls, &mut socket);
-        let mut request: Request = [0; BODY + command::SIZE];
-        stream.read_exact(&mut request)?;
-        if request[0] != PROBE && number(&request[34..42]) % 4 != id as u64 {
-            return Err(ServeError::Refused);
+        for frame in 0..frames {
+            if frame > 0 {
+                socket.1 = deadline(self.timeout)?;
+            }
+            let mut stream = Stream::new(&mut tls, &mut socket);
+            let mut request: Request = [0; BODY + command::SIZE];
+            stream.read_exact(&mut request)?;
+            if request[0] != PROBE && number(&request[34..42]) % 4 != id as u64 {
+                return Err(ServeError::Refused);
+            }
+            let reply = voter
+                .handle(&request)
+                .map_err(ServeError::Storage)?
+                .ok_or(ServeError::Refused)?;
+            stream.write_all(&reply)?;
+            stream.flush()?;
         }
-        let reply = voter
-            .handle(&request)
-            .map_err(ServeError::Storage)?
-            .ok_or(ServeError::Refused)?;
-        stream.write_all(&reply)?;
-        stream.flush()?;
         Ok(())
     }
 }
