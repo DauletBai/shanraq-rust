@@ -129,8 +129,8 @@ fn main() -> Result<()> {
         );
     }
     let mut net = Network([None, None, None]);
-    for id in 0..3 {
-        net.0[id] = Some(Peer::start(dir, id as u8, false)?)
+    for (id, peer) in net.0.iter_mut().enumerate() {
+        *peer = Some(Peer::start(dir, id as u8, false)?)
     }
     let mut first = Coordinator::campaign(BOOK, 1, &mut net)?;
     first.submit(&mut net, payment("one", 2000))??;
@@ -155,8 +155,8 @@ fn main() -> Result<()> {
     ));
     assert_eq!(second.day().journal().len(), 1);
     println!("Partition: one voter cannot confirm payment two.");
-    for id in 0..2 {
-        net.0[id] = Some(Peer::start(dir, id as u8, true)?)
+    for (id, peer) in net.0.iter_mut().enumerate().take(2) {
+        *peer = Some(Peer::start(dir, id as u8, true)?)
     }
     let mut recovered = Coordinator::campaign(BOOK, 4, &mut net)?;
     recovered.submit(&mut net, payment("two", 500))??;
