@@ -37,9 +37,9 @@ The experimental path uses Tokio sockets, httparse and an application-owned resp
 
 Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers by default, or 64 (1 MiB) when persistent connections are enabled. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
 
-Native takes the single data frame from each completed `Full<Bytes>` reply and passes its original storage to the socket alongside the encoded headers. Short writes advance through both slices in order. Empty bodies and HEAD requests only send the headers. A connection reuses the formatted HTTP date while the clock stays in the same second. Response bodies and authorization decisions are never cached.
+Native takes the single data frame from each completed `Full<Bytes>` reply and passes its original storage to the socket alongside the encoded headers. The first vectored write borrows the header and the original body. If it stops within the header, the next write resumes at that byte. Once the header has been sent, the socket receives only the unconsumed body slice. A zero-byte write fails the response. Empty bodies and HEAD requests only send the headers. A connection reuses the formatted HTTP date while the clock stays in the same second. Response bodies and authorization decisions are never cached.
 
-The zero-copy boundary starts after serialization and ends at the socket API. The tests check pointer identity and count allocations during payload extraction. Kernel I/O, request buffering and JSON serialization are outside this guarantee.
+The zero-copy boundary starts after serialization and ends at the socket API. Tests check pointer identity and count allocations during payload extraction and partial writes into a test sink. The encoder formats Content-Length in a stack buffer and uses contiguous status lines for 200 and 201. It writes every response header afresh, including authentication challenges. Kernel I/O, request buffering and JSON serialization are outside this guarantee.
 
 ```sh
 SHANRAQ_HTTP_ENGINE=native cargo test --locked --offline -p shanraq-http --all-features

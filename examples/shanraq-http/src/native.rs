@@ -245,21 +245,32 @@ fn encode(
 ) -> io::Result<usize> {
     let capacity = space.len();
     let mut out = space;
-    out.write_all(b"HTTP/1.1 ")?;
-    out.write_all(status.as_str().as_bytes())?;
-    out.write_all(b" ")?;
-    out.write_all(
-        status
-            .canonical_reason()
-            .unwrap_or("<unknown status code>")
-            .as_bytes(),
-    )?;
-    out.write_all(b"\r\ndate: ")?;
+    // Keep the common success lines contiguous. The rest of the head is
+    // always derived from this reply, including challenges and repeated fields.
+    match status {
+        StatusCode::OK => out.write_all(b"HTTP/1.1 200 OK\r\ndate: ")?,
+        StatusCode::CREATED => out.write_all(b"HTTP/1.1 201 Created\r\ndate: ")?,
+        _ => {
+            out.write_all(b"HTTP/1.1 ")?;
+            out.write_all(status.as_str().as_bytes())?;
+            out.write_all(b" ")?;
+            out.write_all(
+                status
+                    .canonical_reason()
+                    .unwrap_or("<unknown status code>")
+                    .as_bytes(),
+            )?;
+            out.write_all(b"\r\ndate: ")?;
+        }
+    }
     out.write_all(date.at(SystemTime::now())?)?;
     if close {
-        out.write_all(b"\r\nconnection: close")?;
+        out.write_all(b"\r\nconnection: close\r\ncontent-length: ")?;
+    } else {
+        out.write_all(b"\r\ncontent-length: ")?;
     }
-    write!(out, "\r\ncontent-length: {size}\r\n")?;
+    out.write_all(itoa::Buffer::new().format(size).as_bytes())?;
+    out.write_all(b"\r\n")?;
     for (name, value) in headers {
         if matches!(
             *name,
@@ -285,16 +296,23 @@ async fn deliver(
     if body.is_empty() {
         return socket.write_all(head).await;
     }
-    let mut slices = [IoSlice::new(head), IoSlice::new(body)];
-    let mut rest = &mut slices[..];
-    while !rest.is_empty() {
-        let n = socket.write_vectored(rest).await?;
+    // The normal case needs one vectored write. Once the head is out,
+    // write any remaining payload directly from its original allocation.
+    let mut remaining = head;
+    loop {
+        let slices = [IoSlice::new(remaining), IoSlice::new(body)];
+        let n = socket.write_vectored(&slices).await?;
+        if n == remaining.len() + body.len() {
+            return Ok(());
+        }
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        IoSlice::advance_slices(&mut rest, n);
+        if n >= remaining.len() {
+            return socket.write_all(&body[n - remaining.len()..]).await;
+        }
+        remaining = &remaining[n..];
     }
-    Ok(())
 }
 
 /// The caller bounds the whole exchange with the same deadline as Hyper.
@@ -342,17 +360,19 @@ pub async fn serve_session<F: Future<Output = Reply>>(
         #[cfg(feature = "latency-profile")]
         let started = std::time::Instant::now();
         let (parts, body) = reply.into_parts();
+        let status = parts.status;
         let bytes = payload(body).await;
         // Keep any read-ahead intact. At most HEAD bytes can be queued.
         let output = &mut buffer.0[queued.end..queued.end + HEAD];
         let end = encode(
             output,
             &mut date,
-            parts.status,
+            status,
             &parts.headers,
             bytes.len(),
             close,
         )?;
+        drop(parts);
         deliver(
             &mut socket,
             &output[..end],
@@ -363,7 +383,7 @@ pub async fn serve_session<F: Future<Output = Reply>>(
         crate::latency::DELIVERY.elapsed(started);
         if close {
             socket.shutdown().await?;
-            if !persistent && !parts.status.is_client_error() {
+            if !persistent && !status.is_client_error() {
                 return Ok(());
             }
             break;
@@ -519,6 +539,136 @@ mod tests {
                 }
             });
             assert_eq!(stats.count_total, 0);
+        }
+    }
+
+    #[test]
+    fn vectored_delivery_borrows_the_body_even_after_a_short_write() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+        use tokio::io::AsyncWrite;
+
+        struct Sink<'a> {
+            header: &'a [u8],
+            body: &'a [u8],
+            step: usize,
+            written: usize,
+        }
+
+        impl AsyncWrite for Sink<'_> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let offset = self.written - self.header.len();
+                assert!(std::ptr::eq(buf, &self.body[offset..]));
+                let n = self.step.min(buf.len());
+                self.written += n;
+                Poll::Ready(Ok(n))
+            }
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                assert_eq!(bufs.len(), 2);
+                assert!(std::ptr::eq(&*bufs[0], &self.header[self.written..]));
+                assert!(std::ptr::eq(&*bufs[1], self.body));
+                let n = self.step.min(bufs[0].len() + bufs[1].len());
+                self.written += n;
+                Poll::Ready(Ok(n))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                unreachable!()
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                unreachable!()
+            }
+        }
+
+        let header = b"HTTP/1.1 200 OK\r\ncontent-length: 128\r\n\r\n";
+        let data = Bytes::from(vec![42; 128]);
+        let mut cx = Context::from_waker(Waker::noop());
+        for step in [
+            0,
+            1,
+            header.len() - 1,
+            header.len(),
+            header.len() + 1,
+            usize::MAX,
+        ] {
+            let mut sink = Sink {
+                header,
+                body: &data,
+                step,
+                written: 0,
+            };
+            let stats = allocation_counter::measure(|| {
+                let Poll::Ready(result) =
+                    std::pin::pin!(deliver(&mut sink, header, &data)).poll(&mut cx)
+                else {
+                    panic!("sink never blocks")
+                };
+                if step == 0 {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+                } else {
+                    result.unwrap();
+                }
+            });
+            assert_eq!(stats.count_total, 0);
+            assert_eq!(
+                sink.written,
+                if step == 0 {
+                    0
+                } else {
+                    header.len() + data.len()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn status_and_length_survive_changes_on_one_connection() {
+        let mut date = Date::default();
+        let mut out = [0; 512];
+        let mut headers = hyper::HeaderMap::new();
+        for status in [
+            StatusCode::CREATED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::OK,
+            StatusCode::from_u16(599).unwrap(),
+        ] {
+            headers.clear();
+            if status == StatusCode::UNAUTHORIZED {
+                headers.insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Bearer"),
+                );
+            }
+            for size in [usize::MAX, 0, 9, 10, 99, 100, 999, 1000] {
+                for close in [true, false] {
+                    let len = encode(&mut out, &mut date, status, &headers, size, close).unwrap();
+                    let reason = status.canonical_reason().unwrap_or("<unknown status code>");
+                    let stamp = std::str::from_utf8(&date.text).unwrap();
+                    let connection = if close { "connection: close\r\n" } else { "" };
+                    let auth = if status == StatusCode::UNAUTHORIZED {
+                        "www-authenticate: Bearer\r\n"
+                    } else {
+                        ""
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 {} {reason}\r\ndate: {stamp}\r\n{connection}content-length: {size}\r\n{auth}\r\n",
+                        status.as_str()
+                    );
+                    assert_eq!(&out[..len], wire.as_bytes());
+                }
+            }
         }
     }
 

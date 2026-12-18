@@ -422,6 +422,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "itoa",
  "serde",
  "serde_json",
  "shanraq-core",
