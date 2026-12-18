@@ -63,6 +63,9 @@ impl Voter {
             bytes.extend_from_slice(&frame);
             bytes.extend_from_slice(&head);
         }
+        // Grow the vote index before the first durable side effect. No
+        // allocation or incremental growth between sync and the local reply.
+        self.votes.reserve(records.len());
         self.disabled = true;
         self.file.write_all(bytes)?;
         self.file.sync_all()?;

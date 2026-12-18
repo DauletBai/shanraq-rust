@@ -35,7 +35,7 @@ Hyper remains the default. Set `SHANRAQ_HTTP_ENGINE=native` on the server comman
 
 The experimental path uses Tokio sockets, httparse and an application-owned response encoder. It accepts HTTP/1.1 origin-form requests, up to 32 headers in 8 KiB, with CRLF framing, one Host and at most one decimal Content-Length. It rejects transfer coding, upgrades, trailers and Expect. Only fixed-length bodies are accepted for posts. The service limits JSON to 1 KiB and XML to 8 KiB. An invalid transport frame never enters the payment writer. Oversized framed submissions pass through the normal permission and audit checks. Keep the sandbox on loopback.
 
-Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers by default, or 64 (1 MiB) when persistent connections are enabled. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
+Each active socket borrows a 16 KiB buffer that is cleared before reuse. The listener holds at most 16 such buffers by default, 64 (1 MiB) with keep-alive or 128 (2 MiB) with the higher session limit. The allocation tests cover borrowed header parsing, route selection, canonical sequence parsing and response head formatting. Owned HTTP requests, tasks, JSON output and the ledger still allocate.
 
 Native takes the single data frame from each completed `Full<Bytes>` reply and passes its original storage to the socket alongside the encoded headers. The first vectored write borrows the header and the original body. If it stops within the header, the next write resumes at that byte. Once the header has been sent, the socket receives only the unconsumed body slice. A zero-byte write fails the response. Empty bodies and HEAD requests only send the headers. A connection reuses the formatted HTTP date while the clock stays in the same second. Response bodies and authorization decisions are never cached.
 
@@ -48,7 +48,9 @@ cargo test --locked --offline -p shanraq-http --lib -- --nocapture
 
 ## Reuse a connection
 
-To opt in, add `SHANRAQ_HTTP_KEEP_ALIVE=1` to the server command above. Set `SHANRAQ_HTTP_ENGINE=native` as well to exercise Shanraq’s own HTTP/1.1 connection loop. The default engine is Hyper. Both allow up to 64 sockets with this option and use the same bounded 48-entry writer queue per server. Set the option to `0` or unset it to restore one request per socket.
+To opt in, add `SHANRAQ_HTTP_KEEP_ALIVE=1` to the server command above. Set `SHANRAQ_HTTP_ENGINE=native` as well to exercise Shanraq’s own HTTP/1.1 connection loop. The default engine is Hyper. Both allow up to 64 sockets with this option. To return to one request per socket, unset both session variables.
+
+With keep-alive enabled, set `SHANRAQ_HTTP_MAX_SESSIONS=128` to test larger bursts or `64` for the usual limit. Any other value, or setting this variable without keep-alive, fails at startup. Grouped local journals use a writer queue matching the socket limit. Other keep-alive modes retain a 48-job queue and can reject excess work. Compare [throughput and p99](../../benchmarks/results/xxxvii/comparison.md) before increasing the limit. The example still caps each session at four seconds and the book at 1,024 postings.
 
 Try two public health requests in one curl process. Check the verbose output for reuse.
 
@@ -135,11 +137,17 @@ For synthetic local diagnostics only, build the binary with `--features latency-
 
 ## Group commit
 
-Replicated sessions group adjacent ready payments by default. A single request proceeds immediately. To exercise the individual-write control, insert `--serial` before `--create` or `--open`. Both modes use the same book identity, journal format, role checks, audit policy and quorum size.
+Replicated sessions group adjacent ready payments by default. An isolated request after idle proceeds immediately. To exercise the individual-write control, insert `--serial` before `--create` or `--open`. Both modes use the same book identity, journal format, role checks, audit policy and quorum size.
 
-The writer checks the backlog once when it takes the first job. It drains up to 8, 16, 32 or 48 jobs, capped at 16 in the default mode and 48 with keep-alive. It stops as soon as the queue is empty. No timer delays a lone request. A balance, receipt or audit read ends the current group. Each request keeps its own credential and outcome. Invalid inputs, repeated payment IDs, conflicting XML references and insufficient funds use ordered individual processing. An earlier credit may fund a later debit. The writer never queues an unfunded instruction for later settlement.
+Only grouped local journals with keep-alive wait briefly for adjacent payments. After committing a group of at least four jobs, the writer samples the queue before returning any replies. It adds the waiting job count to the submitted group size, capped at the queue limit. For example, a group of 82 with 46 jobs already waiting suggests a target of 128 when enabled. A cancelled caller removed before submission does not count toward the submitted size. The queue can include a read or a disconnected client, so the estimate is only a hint.
 
-For eligible groups, the active voters append independently replayable records and sync their journals in parallel. A verified majority must acknowledge the entire group before the writer returns any successful receipt. Two persistent workers each own one local voter. The writer handles the third voter and collects both worker replies before it starts the next group. Each worker has one command slot. A disconnected worker supplies no vote. Dropping the transport joins the workers and releases the journal locks. After an uncertain vote, the writer refuses further settlements and reads of settlement state until recovery. A crash can leave a prefix. Reopen the same book and retry the original IDs.
+The next group can use that estimate for 2 ms after the previous flush. Without recent demand, an isolated payment starts immediately. With at least four ready jobs and no usable estimate, the target rounds up to 8, 16, 32, 64 or optionally 128. The writer can take more ready jobs up to capacity. If it needs to wait, collection has a single deadline from the start of the group. The window is 2 ms for targets up to 64 and 4 ms for larger targets. Only the opt-in 128-session configuration can use the longer window. This helps avoid splitting a large burst across two disk flushes but can add delay when demand falls. See the [paired journal study](../../benchmarks/results/xxxviii/README.md). New arrivals never extend it. Timer resolution and scheduling can add delay. A read ends collection even below target. A burst that suddenly stops can leave its final payment waiting until the deadline.
+
+The default single-use service drains up to 16 ready jobs. In-memory, serial and private cluster sessions drain up to 48 ready jobs with keep-alive. These paths do not start a collection timer. A custom Tokio host for grouped local sessions must enable its time driver.
+
+A balance, receipt or audit read ends the current group. Each request keeps its own credential and outcome. Invalid inputs, repeated payment IDs, conflicting XML references and insufficient funds use ordered individual processing. An earlier credit may fund a later debit. The writer never queues an unfunded instruction for later settlement.
+
+For eligible groups, the active voters append independently replayable records and sync their journals in parallel. A verified majority must acknowledge the entire group before the writer returns any successful receipt. Single commands also use parallel local broadcasts. Two persistent workers each own one local voter. The writer handles the third voter and collects both worker replies before it starts the next group. Each worker has one command slot. A disconnected worker supplies no vote. Dropping the transport joins the workers and releases the journal locks. After an uncertain vote, the writer refuses further settlements and reads of settlement state until recovery. A crash can leave a prefix. Reopen the same book and retry the original IDs.
 
 A request that times out before admission can be skipped. Once admitted, settlement can finish after the connection closes. Always resolve timeouts by checking the receipt or retrying the same instruction.
 
@@ -188,7 +196,7 @@ The first check requires a complete history from sequence one. For later windows
 
 ## Resource limits
 
-- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections by default (48 entries and 64 connections with keep-alive). Local replication uses two additional persistent journal workers. A full task set pauses acceptance. The operating system may queue other connections.
+- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections by default (64 or 128 connections with keep-alive and the queue limits described under [group commit](#group-commit)). Local replication uses two additional persistent journal workers. A full task set pauses acceptance. The operating system may queue other connections.
 - One request per connection by default. The four-second deadline starts at acceptance and covers request processing and response delivery. A slow client can lose its connection without receiving an HTTP status.
 - Up to 32 headers, an 8192-byte HTTP/1 read buffer limit and body limits of 1,024 bytes for JSON and 8,192 bytes for XML.
 - Up to 1024 journal entries. Existing IDs remain available for retries when the journal fills. The example never silently evicts a posting.

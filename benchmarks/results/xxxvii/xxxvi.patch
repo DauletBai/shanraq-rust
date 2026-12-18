@@ -1,0 +1,122 @@
+--- a/examples/shanraq-http/src/api.rs
++++ b/examples/shanraq-http/src/api.rs
+@@ -334,7 +334,7 @@
+ 
+ const WINDOW: std::time::Duration = std::time::Duration::from_millis(2);
+ 
+-// Follow recent demand, including non-power-of-two bursts.
++// Learn the observed size of a burst, including non-power-of-two groups.
+ // Without recent demand, an isolated job never starts a timer.
+ fn gather_target(recent: usize, ready: usize, limit: usize) -> usize {
+     if recent >= 4 && ready <= recent {
+@@ -397,7 +397,7 @@
+                 pending.push(job);
+                 continue;
+             }
+-            flush(&mut engine, &mut pending, &queue);
++            flush(&mut engine, &mut pending);
+             if job.tx.is_closed() {
+                 break;
+             }
+@@ -414,28 +414,18 @@
+             let _ = job.tx.send(r);
+             break;
+         }
+-        let demand = flush(&mut engine, &mut pending, &queue);
+-        previous = (coalesce && demand >= 4).then(|| (tokio::time::Instant::now(), demand));
+-    }
+-}
+-
+-// Sample before waking the clients. A closed-loop client cannot yet have
+-// enqueued its next payment, so a backlog here represents additional demand.
+-// Never wait on a tiny group just because another job is queued.
+-fn burst_demand(group: usize, queued: usize, limit: usize) -> usize {
+-    if group < 4 {
+-        0
+-    } else {
+-        (group + queued).min(limit)
+-    }
+-}
+-
+-fn flush(engine: &mut Engine, pending: &mut Vec<Job>, queue: &mpsc::Receiver<Job>) -> usize {
++        let size = pending.len();
++        flush(&mut engine, &mut pending);
++        previous = (coalesce && size >= 4).then(|| (tokio::time::Instant::now(), size));
++    }
++}
++
++fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
+     // Cancellation during collection is still before admission. Once we
+     // enter submit_group every result must be resolved, even on disconnect.
+     pending.retain(|job| !job.tx.is_closed());
+     if pending.is_empty() {
+-        return 0;
++        return;
+     }
+     #[cfg(feature = "latency-profile")]
+     {
+@@ -487,11 +477,9 @@
+         .zip(answers)
+         .map(|((job, payment), answer)| post_reply(job, payment, answer))
+         .collect();
+-    let demand = burst_demand(pending.len(), queue.len(), queue.max_capacity());
+     for (job, reply) in pending.drain(..).zip(replies) {
+         let _ = job.tx.send(reply);
+     }
+-    demand
+ }
+ 
+ // Preserve the sorted JSON wire order without allocating a Value tree.
+@@ -619,17 +607,6 @@
+     }
+ 
+     #[test]
+-    fn burst_target_includes_backlog_once_and_respects_capacity() {
+-        assert_eq!(burst_demand(3, 90, 128), 0);
+-        assert_eq!(burst_demand(82, 46, 128), 128);
+-        assert_eq!(burst_demand(82, 100, 128), 128);
+-        assert_eq!(burst_demand(52, 12, 64), 64);
+-        assert_eq!(burst_demand(45, 0, 128), 45);
+-        assert_eq!(gather_target(burst_demand(82, 46, 128), 46, 128), 128);
+-        assert_eq!(gather_target(burst_demand(20, 0, 128), 1, 128), 20);
+-    }
+-
+-    #[test]
+     fn coalescing_needs_a_burst_and_tracks_uneven_groups() {
+         for n in 1..4 {
+             assert_eq!(gather_target(0, n, 64), 0);
+@@ -706,22 +683,6 @@
+                 .unwrap(),
+             )),
+         };
+-        // Exercise the same pre-delivery estimate as the real writer.
+-        // A cancelled caller must not contribute to the admitted group.
+-        let mut staged = Vec::new();
+-        let mut waiters = Vec::new();
+-        for _ in 0..5 {
+-            let (tx, rx) = oneshot::channel();
+-            waiters.push(rx);
+-            staged.push(Job {
+-                #[cfg(feature = "latency-profile")]
+-                submitted: std::time::Instant::now(),
+-                token: Some(reader.clone()),
+-                action: post("DENIED"),
+-                tx,
+-            });
+-        }
+-        drop(waiters.pop());
+         let first = add(&operator, post("ONE"));
+         drop(add(&operator, post("CANCELLED")));
+         let denied = add(&reader, post("DENIED"));
+@@ -729,11 +690,6 @@
+         let retry = add(&operator, post("ONE"));
+         let second = add(&operator, post("TWO"));
+         let last = add(&reader, Action::Balances);
+-        let mut engine = engine;
+-        assert_eq!(flush(&mut engine, &mut staged, &queue), 4 + 7);
+-        for waiter in waiters {
+-            assert_eq!(waiter.await.unwrap().status(), StatusCode::FORBIDDEN);
+-        }
+         drop(send);
+         let writer = tokio::task::spawn_blocking(move || run_writer(engine, queue, true));
+         let postings = async |response: Reply| {

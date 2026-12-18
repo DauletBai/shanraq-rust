@@ -130,14 +130,28 @@ impl Sandbox {
         Self::with_sessions(address, false)
     }
 
-    /// Keep a bounded channel independent of client input. Reserve a
-    /// scheduling boundary even when every persistent socket posts at once.
+    /// Only the grouped, file-backed local service coalesces persistent requests.
     pub fn with_sessions(address: SocketAddr, sessions: bool) -> Result<Self, Error> {
-        let limit = if sessions {
-            crate::SESSION_LIMIT - crate::CONNECTIONS
-        } else {
-            crate::CONNECTIONS
-        };
+        Self::with_connection_limit(
+            address,
+            if sessions {
+                crate::SESSION_LIMIT
+            } else {
+                crate::CONNECTIONS
+            },
+        )
+    }
+
+    /// Match the writer to the listener. Only a grouped local backend grows
+    /// its queue in the 128-session experiment. Other backends retain backpressure.
+    pub fn with_connection_limit(address: SocketAddr, connections: usize) -> Result<Self, Error> {
+        if !matches!(
+            connections,
+            crate::CONNECTIONS | crate::SESSION_LIMIT | crate::BURST_LIMIT
+        ) {
+            return Err(Error::Configuration);
+        }
+        let sessions = connections != crate::CONNECTIONS;
         let grant = |name, role, var| {
             let token = std::env::var(var).map_err(|_| Error::Configuration)?;
             Grant::new(name, role, &token)
@@ -154,14 +168,19 @@ impl Sandbox {
             grant("observer", Role::Reader, "SHANRAQ_READER_TOKEN")?,
             grant("audit", Role::Auditor, "SHANRAQ_AUDITOR_TOKEN")?,
         ];
-        let service = crate::local::service(&opening(), MAX_POSTINGS, grants)?;
+        let (service, grouped_local) = crate::local::configured(&opening(), MAX_POSTINGS, grants)?;
         let service = Engine::new(service, &[("SNAAKZK0", A), ("SNBBKZK0", B)])?;
         eprintln!(
             "Audit public key: {}",
             serde_json::to_string(&service.public_key()).expect("key bytes")
         );
+        let limit = match (sessions, grouped_local) {
+            (false, _) => crate::CONNECTIONS,
+            (true, false) => crate::SESSION_LIMIT - crate::CONNECTIONS,
+            (true, true) => connections,
+        };
         let (writer, queue) = mpsc::channel(limit);
-        tokio::task::spawn_blocking(move || run_writer(service, queue));
+        tokio::task::spawn_blocking(move || run_writer(service, queue, sessions && grouped_local));
         Ok(Self {
             host: HeaderValue::from_str(&address.to_string()).expect("numeric socket address"),
             writer,
@@ -301,29 +320,85 @@ struct Job {
     tx: oneshot::Sender<Reply>,
 }
 
-// Only sample backlog once per drain. The first request never waits for
-// a peer. Round up to a small budget so simultaneous arrivals can still
-// share a commit. try_recv stops immediately when the queue is empty.
+// Round up a recent burst to leave room for adjacent arrivals.
 fn drain_budget(ready: usize, capacity: usize) -> usize {
     let budget = match ready {
         0..=8 => 8,
         9..=16 => 16,
         17..=32 => 32,
+        33..=64 => 64,
         _ => capacity,
     };
     budget.min(capacity).min(shanraq_recovery::MAX_GROUP)
 }
 
-fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
-    let limit = queue.max_capacity();
+const WINDOW: std::time::Duration = std::time::Duration::from_millis(2);
+
+// Under a large burst a split group can cost a second journal sync.
+// Keep the short window for ordinary sessions and for learning new demand.
+fn collection_window(target: usize) -> std::time::Duration {
+    if target > crate::SESSION_LIMIT {
+        WINDOW * 2
+    } else {
+        WINDOW
+    }
+}
+
+// Follow recent demand, including non-power-of-two bursts.
+// Without recent demand, an isolated job never starts a timer.
+fn gather_target(recent: usize, ready: usize, limit: usize) -> usize {
+    if recent >= 4 && ready <= recent {
+        recent.min(limit)
+    } else if ready >= 4 {
+        drain_budget(ready, limit)
+    } else {
+        0
+    }
+}
+
+// Called only on the dedicated blocking writer. An arriving read wakes it
+// immediately and fences the group. Arrivals cannot extend the deadline.
+fn receive_until(queue: &mut mpsc::Receiver<Job>, deadline: tokio::time::Instant) -> Option<Job> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::time::timeout_at(deadline, queue.recv())
+            .await
+            .ok()
+            .flatten()
+    })
+}
+
+fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool) {
+    let limit = queue.max_capacity().min(shanraq_recovery::MAX_GROUP);
     let mut pending = Vec::with_capacity(limit);
+    let mut previous: Option<(tokio::time::Instant, usize)> = None;
     while let Some(first) = queue.blocking_recv() {
-        // Drain only ready work. Reads fence adjacent groups. A cancelled
-        // waiter can be skipped until admission, never after submission.
-        let budget = drain_budget(1 + queue.len(), limit);
+        let ready = 1 + queue.len();
+        let recent = previous
+            .filter(|(stamp, _)| stamp.elapsed() < WINDOW)
+            .map_or(0, |(_, size)| size);
+        let target = if coalesce {
+            gather_target(recent, ready, limit)
+        } else {
+            0
+        };
+        let deadline =
+            (target > 0).then(|| tokio::time::Instant::now() + collection_window(target));
+        let budget = if coalesce {
+            limit
+        } else {
+            drain_budget(ready, limit)
+        };
         let mut next = Some(first);
         for _ in 0..budget {
-            let Some(job) = next.take().or_else(|| queue.try_recv().ok()) else {
+            let Some(job) = next.take().or_else(|| queue.try_recv().ok()).or_else(|| {
+                if pending.is_empty() || pending.len() >= target {
+                    return None;
+                }
+                receive_until(&mut queue, deadline?)
+            }) else {
                 break;
             };
             if job.tx.is_closed() {
@@ -333,9 +408,9 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
                 pending.push(job);
                 continue;
             }
-            flush(&mut engine, &mut pending);
+            flush(&mut engine, &mut pending, &queue);
             if job.tx.is_closed() {
-                continue;
+                break;
             }
             let token = job.token.as_deref();
             let r = match job.action {
@@ -348,14 +423,30 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
                 _ => unreachable!(),
             };
             let _ = job.tx.send(r);
+            break;
         }
-        flush(&mut engine, &mut pending);
+        let demand = flush(&mut engine, &mut pending, &queue);
+        previous = (coalesce && demand >= 4).then(|| (tokio::time::Instant::now(), demand));
     }
 }
 
-fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
+// Sample before waking the clients. A closed-loop client cannot yet have
+// enqueued its next payment, so a backlog here represents additional demand.
+// Never wait on a tiny group just because another job is queued.
+fn burst_demand(group: usize, queued: usize, limit: usize) -> usize {
+    if group < 4 {
+        0
+    } else {
+        (group + queued).min(limit)
+    }
+}
+
+fn flush(engine: &mut Engine, pending: &mut Vec<Job>, queue: &mpsc::Receiver<Job>) -> usize {
+    // Cancellation during collection is still before admission. Once we
+    // enter submit_group every result must be resolved, even on disconnect.
+    pending.retain(|job| !job.tx.is_closed());
     if pending.is_empty() {
-        return;
+        return 0;
     }
     #[cfg(feature = "latency-profile")]
     {
@@ -407,9 +498,11 @@ fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
         .zip(answers)
         .map(|((job, payment), answer)| post_reply(job, payment, answer))
         .collect();
+    let demand = burst_demand(pending.len(), queue.len(), queue.max_capacity());
     for (job, reply) in pending.drain(..).zip(replies) {
         let _ = job.tx.send(reply);
     }
+    demand
 }
 
 // Preserve the sorted JSON wire order without allocating a Value tree.
@@ -534,6 +627,150 @@ mod tests {
         }
         assert_eq!(drain_budget(5, 2), 2);
         assert_eq!(drain_budget(200, 200), shanraq_recovery::MAX_GROUP);
+    }
+
+    #[test]
+    fn only_large_group_targets_extend_collection() {
+        for n in 1..=crate::BURST_LIMIT {
+            let ms = if n <= 64 { 2 } else { 4 };
+            assert_eq!(collection_window(n).as_millis(), ms);
+            assert_eq!(collection_window(gather_target(n, 1, 64)), WINDOW);
+        }
+        assert_eq!(gather_target(0, 1, 128), 0);
+        assert_eq!(collection_window(gather_target(82, 1, 128)), WINDOW * 2);
+    }
+
+    #[test]
+    fn burst_target_includes_backlog_once_and_respects_capacity() {
+        assert_eq!(burst_demand(3, 90, 128), 0);
+        assert_eq!(burst_demand(82, 46, 128), 128);
+        assert_eq!(burst_demand(82, 100, 128), 128);
+        assert_eq!(burst_demand(52, 12, 64), 64);
+        assert_eq!(burst_demand(45, 0, 128), 45);
+        assert_eq!(gather_target(burst_demand(82, 46, 128), 46, 128), 128);
+        assert_eq!(gather_target(burst_demand(20, 0, 128), 1, 128), 20);
+    }
+
+    #[test]
+    fn coalescing_needs_a_burst_and_tracks_uneven_groups() {
+        for n in 1..4 {
+            assert_eq!(gather_target(0, n, 64), 0);
+        }
+        assert_eq!(gather_target(0, 15, 64), 16);
+        assert_eq!(gather_target(11, 1, 64), 11);
+        assert_eq!(gather_target(11, 17, 64), 32);
+        assert_eq!(gather_target(64, 1, 64), 64);
+        assert_eq!(gather_target(64, 65, 64), 64);
+        assert_eq!(gather_target(0, 64, 128), 64);
+        assert_eq!(gather_target(64, 65, 128), 128);
+        assert_eq!(gather_target(115, 1, 128), 115);
+    }
+
+    #[tokio::test]
+    async fn deadline_leaves_late_messages_for_the_next_drain() {
+        let (send, mut queue) = mpsc::channel(8);
+        let (tx, _rx) = oneshot::channel();
+        send.try_send(Job {
+            #[cfg(feature = "latency-profile")]
+            submitted: std::time::Instant::now(),
+            token: None,
+            action: Action::Balances,
+            tx,
+        })
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            assert!(receive_until(&mut queue, tokio::time::Instant::now()).is_none());
+            assert!(matches!(queue.try_recv().unwrap().action, Action::Balances));
+            assert!(receive_until(&mut queue, tokio::time::Instant::now() + WINDOW).is_none());
+            drop(send);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn burst_preserves_read_fences_roles_and_cancellation() {
+        let operator = "ab".repeat(32);
+        let reader = "cd".repeat(32);
+        let grants = vec![
+            Grant::new(
+                "op",
+                Role::Operator {
+                    from: A.into(),
+                    to: B.into(),
+                },
+                &operator,
+            )
+            .unwrap(),
+            Grant::new("reader", Role::Reader, &reader).unwrap(),
+        ];
+        let service = shanraq_security::Service::new(&opening(), 64, grants, 64).unwrap();
+        let engine = Engine::new(service, &[("SNAAKZK0", A), ("SNBBKZK0", B)]).unwrap();
+        let (send, queue) = mpsc::channel(64);
+        let add = |token: &str, action| {
+            let (tx, rx) = oneshot::channel();
+            send.try_send(Job {
+                #[cfg(feature = "latency-profile")]
+                submitted: std::time::Instant::now(),
+                token: Some(token.to_owned()),
+                action,
+                tx,
+            })
+            .unwrap();
+            rx
+        };
+        let post = |id: &str| Action::Post {
+            xml: false,
+            body: Ok(Bytes::from(
+                serde_json::to_vec(&json!({
+                    "id":id,"from":A,"to":B,"currency":"KZT","amount_minor":1
+                }))
+                .unwrap(),
+            )),
+        };
+        // Exercise the same pre-delivery estimate as the real writer.
+        // A cancelled caller must not contribute to the admitted group.
+        let mut staged = Vec::new();
+        let mut waiters = Vec::new();
+        for _ in 0..5 {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(rx);
+            staged.push(Job {
+                #[cfg(feature = "latency-profile")]
+                submitted: std::time::Instant::now(),
+                token: Some(reader.clone()),
+                action: post("DENIED"),
+                tx,
+            });
+        }
+        drop(waiters.pop());
+        let first = add(&operator, post("ONE"));
+        drop(add(&operator, post("CANCELLED")));
+        let denied = add(&reader, post("DENIED"));
+        let read = add(&reader, Action::Balances);
+        let retry = add(&operator, post("ONE"));
+        let second = add(&operator, post("TWO"));
+        let last = add(&reader, Action::Balances);
+        let mut engine = engine;
+        assert_eq!(flush(&mut engine, &mut staged, &queue), 4 + 7);
+        for waiter in waiters {
+            assert_eq!(waiter.await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        drop(send);
+        let writer = tokio::task::spawn_blocking(move || run_writer(engine, queue, true));
+        let postings = async |response: Reply| {
+            let buf = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&buf).unwrap()["postings"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(first.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(denied.await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(postings(read.await.unwrap()).await, 1);
+        assert_eq!(retry.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(second.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(postings(last.await.unwrap()).await, 2);
+        writer.await.unwrap();
     }
 
     #[test]

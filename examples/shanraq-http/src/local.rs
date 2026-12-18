@@ -90,9 +90,31 @@ impl Local {
             inline,
         })
     }
+
+    // Single submissions and grouped writes share the same bounded lanes.
+    // Always drain both replies before reusing either lane.
+    fn dispatch(&mut self, frames: Frames, payload: Option<Arc<[u8]>>) -> Replies {
+        let [a, b, c] = frames;
+        let [x, y] = &self.lanes;
+        let sent_x = a.is_some_and(|h| x.send(h, payload.clone()));
+        let sent_y = b.is_some_and(|h| y.send(h, payload.clone()));
+        let z = c.and_then(|h| {
+            match payload {
+                Some(bytes) => self.inline.handle_batch(&h, &bytes),
+                None => self.inline.handle(&h),
+            }
+            .ok()
+            .flatten()
+        });
+        [x.finish(sent_x), y.finish(sent_y), z]
+    }
 }
 
 impl Transport for Local {
+    fn broadcast(&mut self, frames: Frames) -> Replies {
+        self.dispatch(frames, None)
+    }
+
     fn exchange(&mut self, id: u8, request: &Request) -> Option<Reply> {
         if id == 2 {
             return self.inline.handle(request).ok().flatten();
@@ -106,13 +128,7 @@ impl BatchTransport for Local {
     fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
         #[cfg(feature = "latency-profile")]
         let started = std::time::Instant::now();
-        let [a, b, c] = frames;
-        let [x, y] = &self.lanes;
-        let bytes = Arc::<[u8]>::from(payload);
-        let sent_x = a.is_some_and(|h| x.send(h, Some(bytes.clone())));
-        let sent_y = b.is_some_and(|h| y.send(h, Some(bytes)));
-        let z = c.and_then(|h| self.inline.handle_batch(&h, payload).ok().flatten());
-        let replies = [x.finish(sent_x), y.finish(sent_y), z];
+        let replies = self.dispatch(frames, Some(Arc::from(payload)));
         #[cfg(feature = "latency-profile")]
         crate::latency::VOTERS.elapsed(started);
         replies
@@ -170,9 +186,17 @@ pub fn service(
     limit: usize,
     grants: Vec<Grant>,
 ) -> Result<Service, Error> {
+    configured(opening, limit, grants).map(|(service, _)| service)
+}
+
+pub(crate) fn configured(
+    opening: &[(&str, Money)],
+    limit: usize,
+    grants: Vec<Grant>,
+) -> Result<(Service, bool), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() {
-        return Service::new(opening, limit, grants, 1024);
+        return Service::new(opening, limit, grants, 1024).map(|s| (s, false));
     }
     let serial = args.first().is_some_and(|arg| arg == "--serial");
     let [mode, path, book_id, extra @ ..] = &args[usize::from(serial)..] else {
@@ -202,7 +226,8 @@ pub fn service(
             Service::with_backend(opening, grants, 1024, connect)
         } else {
             Service::with_backend(opening, grants, 1024, || connect().map(Grouped))
-        };
+        }
+        .map(|s| (s, false));
     }
     let strategy = match (mode.to_str(), extra) {
         (Some("--create"), []) => Start::Create,
@@ -228,6 +253,7 @@ pub fn service(
     } else {
         Service::with_backend(opening, grants, 1024, || open().map(Grouped))
     }
+    .map(|s| (s, !serial))
 }
 
 fn start(

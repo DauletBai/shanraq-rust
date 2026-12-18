@@ -43,15 +43,24 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
-    let limit = if persistent {
-        shanraq_http::SESSION_LIMIT
-    } else {
-        CONNECTIONS
+    let limit = match (
+        persistent,
+        std::env::var("SHANRAQ_HTTP_MAX_SESSIONS").as_deref(),
+    ) {
+        (false, Err(std::env::VarError::NotPresent)) => CONNECTIONS,
+        (true, Err(std::env::VarError::NotPresent) | Ok("64")) => shanraq_http::SESSION_LIMIT,
+        (true, Ok("128")) => shanraq_http::BURST_LIMIT,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SHANRAQ_HTTP_MAX_SESSIONS requires keep-alive and either 64 or 128",
+            ));
+        }
     };
     let mut idle = Vec::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    let app = api::Sandbox::with_sessions(address, persistent).map_err(io::Error::other)?;
+    let app = api::Sandbox::with_connection_limit(address, limit).map_err(io::Error::other)?;
     let mut tasks = JoinSet::<Option<native::Buffer>>::new();
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);

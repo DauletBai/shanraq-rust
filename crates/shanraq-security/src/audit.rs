@@ -179,7 +179,9 @@ pub(crate) struct Trail {
     signer: Signer,
     before: Cursor,
     head: Cursor,
-    events: VecDeque<Event>,
+    // Keep each post-event digest so eviction does not re-serialize and
+    // hash an old event. Report verification still rebuilds the entire chain.
+    events: VecDeque<(Event, [u8; 32])>,
     limit: usize,
 }
 impl Trail {
@@ -207,8 +209,11 @@ impl Trail {
         posting: Option<usize>,
     ) {
         if self.events.len() == self.limit {
-            let oldest = self.events.pop_front().expect("positive limit");
-            self.before = self.before.advance(&oldest);
+            let (oldest, digest) = self.events.pop_front().expect("positive limit");
+            self.before = Cursor {
+                sequence: oldest.sequence,
+                digest,
+            };
         }
         let event = Event {
             sequence: self.head.sequence + 1,
@@ -223,14 +228,42 @@ impl Trail {
             posting,
         };
         self.head = self.head.advance(&event);
-        self.events.push_back(event);
+        self.events.push_back((event, self.head.digest));
     }
     pub(crate) fn report(&self) -> Report {
         Report {
             before: self.before,
             head: self.head,
-            events: self.events.iter().cloned().collect(),
+            events: self.events.iter().map(|(e, _)| e.clone()).collect(),
             signature: self.signer.sign(&window(self.before, self.head)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evicted_digests_match_the_original_chain_across_wraps() {
+        for size in [1, 3, 16] {
+            let mut trail = Trail::new(size).unwrap();
+            let mut cursors = vec![Cursor::default()];
+            for i in 1..=64 {
+                trail.record(
+                    Some("operator"),
+                    Action::Transfer,
+                    Decision::Settled,
+                    Some([i as u8; 32]),
+                    Some(i),
+                );
+                let report = trail.report();
+                let expected = cursors[i - 1].advance(report.events.last().unwrap());
+                cursors.push(expected);
+                assert_eq!(report.head, expected);
+                assert_eq!(report.before, cursors[i.saturating_sub(size)]);
+                assert!(report.verify(&trail.public_key(), Some(cursors[i - 1])));
+            }
         }
     }
 }

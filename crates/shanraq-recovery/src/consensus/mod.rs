@@ -2,6 +2,7 @@
 //! A successful campaign fences older writers and re-proposes the highest
 //! accepted value for each uncovered slot. See CONSENSUS.md for
 //! the trusted transport, durable storage and single-book assumptions.
+use super::command::canonical;
 use super::*;
 use std::io::{Read, Seek, Write};
 
@@ -153,10 +154,13 @@ impl Voter {
             head,
             disabled: false,
         };
+        // Read ahead on a duplicate handle under the original exclusive lock.
+        // Replay never appends. Still reject a torn frame or digest at EOF.
+        let mut input = io::BufReader::with_capacity(64 * 1024, node.file.try_clone()?);
         let mut frame = [0; BODY + command::SIZE];
-        while node.file.read(&mut frame[..1])? != 0 {
-            node.file.read_exact(&mut frame[1..])?;
-            node.file.read_exact(&mut header)?;
+        while input.read(&mut frame[..1])? != 0 {
+            input.read_exact(&mut frame[1..])?;
+            input.read_exact(&mut header)?;
             if header != chain(node.head, &frame)
                 || frame[0] == READ
                 || node.step(&frame, true)?.is_none()
@@ -238,9 +242,6 @@ impl Voter {
         }
         Ok(Some(response(r, num, &body)))
     }
-}
-fn canonical(value: &Record) -> bool {
-    matches!(Command::decode(value).and_then(|c|c.encode()), Ok(v) if v==*value)
 }
 fn response(r: &Request, num: u64, body: &Record) -> Reply {
     let mut reply = [0; 40 + command::SIZE];

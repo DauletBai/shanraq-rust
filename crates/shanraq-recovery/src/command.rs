@@ -31,6 +31,28 @@ pub enum Outcome {
     Closed(Report),
 }
 
+// Validate a vote without materializing three owned strings. Padding must
+// be entirely zero beyond the visible identifier, including the two unused
+// bytes between short identifiers and the reference digests in opcode 7.
+pub(super) fn canonical(record: &Record) -> bool {
+    let valid = |field: &[u8]| {
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        field[end..].iter().all(|&b| b == 0)
+            && std::str::from_utf8(&field[..end]).is_ok_and(|s| Id::new(s).is_ok())
+    };
+    match record[0] {
+        code @ (1..=3 | 7) => {
+            let width = if code == 7 { SHORT } else { ID };
+            matches!(&record[CCY..CCY + 3], b"USD" | b"KZT")
+                && (code != 7 || record[1 + 3 * SHORT..CCY - 64].iter().all(|&b| b == 0))
+                && record[1..1 + 3 * width].chunks_exact(width).all(valid)
+        }
+        4 | 5 => valid(&record[1..1 + ID]) && record[1 + ID..].iter().all(|&b| b == 0),
+        6 => record[1..].iter().all(|&b| b == 0),
+        _ => false,
+    }
+}
+
 impl<'a> Command<'a> {
     // Encode only validated identifiers. In particular a retry with an overlong
     // or ambiguous ID must not get truncated to a previously accepted one.
@@ -142,5 +164,43 @@ impl<'a> Command<'a> {
             Outcome::Payment(status),
             (binds || before != Some(status)).then_some(record),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_validation_matches_wire_round_trip() {
+        let check = |record: &Record| {
+            let legacy =
+                matches!(Command::decode(record).and_then(|cmd|cmd.encode()),Ok(r) if r==*record);
+            assert_eq!(canonical(record), legacy, "{record:?}");
+        };
+        for code in 1..=7 {
+            let mut record = [0; SIZE];
+            record[0] = code;
+            if code != 6 {
+                record[1] = b'A';
+            }
+            if matches!(code, 1..=3 | 7) {
+                let width = if code == 7 { SHORT } else { ID };
+                record[1 + width] = b'B';
+                record[1 + 2 * width..1 + 3 * width].fill(b'C');
+                record[CCY..CCY + 3].copy_from_slice(b"KZT");
+                if code == 7 {
+                    record[CCY - 64..CCY].fill(0xff);
+                }
+            }
+            assert!(canonical(&record));
+            for i in 0..SIZE {
+                for byte in [0, 1, 7, b' ', b'!', b'~', 127, 255] {
+                    let mut changed = record;
+                    changed[i] = byte;
+                    check(&changed);
+                }
+            }
+        }
     }
 }

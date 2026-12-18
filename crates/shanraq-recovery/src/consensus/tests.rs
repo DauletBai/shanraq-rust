@@ -1239,3 +1239,28 @@ fn local_campaign_requires_matching_book_voters_and_fresh_ballot() {
     assert_eq!(recovered.day().journal().len(), 1);
     assert!(nodes.iter().all(|v| v.votes[0].0 == 3));
 }
+
+#[test]
+fn replay_crosses_read_buffer_and_rejects_torn_tail() {
+    let mut net = Cluster::new("buffer-boundary");
+    let mut leader = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    let commands: Vec<_> = (0..MAX_GROUP).map(|_| pay("duplicate", 1)).collect();
+    for _ in 0..3 {
+        leader.submit_batch(&mut net, &commands).unwrap();
+    }
+    net.restart();
+    let recovered = Coordinator::campaign(BOOK, 2, &mut net).unwrap();
+    assert_eq!(recovered.decided(), leader.decided());
+    assert_eq!(recovered.day().journal().len(), 1);
+    net.nodes.clear();
+    let path = net.dir.join("0");
+    let size = fs::metadata(&path).unwrap().len();
+    assert!(size > 65536);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    assert!(Voter::open(BOOK, 0, &path).is_err());
+}

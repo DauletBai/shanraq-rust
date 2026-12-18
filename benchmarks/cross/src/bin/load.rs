@@ -60,9 +60,10 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     let addr: SocketAddr = args[1].parse().unwrap();
     assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    let sustained = args[2] == "sustained";
     let payment = match args[2].as_str() {
         "json" => false,
-        "payment" => true,
+        "payment" | "sustained" => true,
         _ => panic!(),
     };
     let clients: usize = args[3].parse().unwrap();
@@ -71,12 +72,14 @@ fn main() {
     let mode = env::var("CROSS_MODE").unwrap_or_default();
     let sessions = matches!(mode.as_str(), "keep" | "close");
     let keep = mode == "keep";
+    assert!(!sustained || keep);
+    let payment_limit = if sustained { 65_536 } else { 1024 };
     let first = if sessions { 0 } else { offset };
     let total = offset.checked_add(count).unwrap();
     assert!(
-        (1..=64).contains(&clients)
+        (1..=if sustained { 128 } else { 64 }).contains(&clients)
             && clients <= count
-            && total <= if payment { 1024 } else { 8192 }
+            && total <= if payment { payment_limit } else { 8192 }
     );
     assert!(!sessions || (offset.is_multiple_of(clients) && count.is_multiple_of(clients)));
     let connection = if keep { "keep-alive" } else { "close" };
@@ -152,7 +155,7 @@ fn main() {
         let expected = if payment {
             let row: Value = serde_json::from_str(body).unwrap();
             let n = row["sequence"].as_u64().unwrap();
-            assert!((1..=1024).contains(&n));
+            assert!((1..=payment_limit as u64).contains(&n));
             sequences.push(n);
             // Match the stable wire order of the sandbox's typed response.
             json!({"currency":"KZT","from_after_minor":100000-n,"id":format!("PAY-{id}"),
@@ -167,8 +170,19 @@ fn main() {
         sorted.sort_unstable();
         assert!(sorted.into_iter().eq((first + 1..=total).map(|n| n as u64)));
     }
-    println!(
-        "{}",
-        json!({"elapsed_ns":elapsed.as_nanos(),"connections":sockets.load(Ordering::Relaxed),"samples_ns":rows.iter().filter(|r|r.0>offset).map(|r|r.2).collect::<Vec<_>>(),"sequences":sequences})
-    );
+    let mut result = json!({
+        "elapsed_ns":elapsed.as_nanos(),
+        "connections":sockets.load(Ordering::Relaxed),
+        "samples_ns":rows.iter().filter(|r|r.0>offset).map(|r|r.2).collect::<Vec<_>>(),
+        "sequences":sequences
+    });
+    if sustained {
+        result["finished_ns"] = json!(
+            rows.iter()
+                .skip(offset)
+                .map(|row| (row.1 - *start.get().unwrap()).as_nanos())
+                .collect::<Vec<_>>()
+        );
+    }
+    println!("{result}");
 }

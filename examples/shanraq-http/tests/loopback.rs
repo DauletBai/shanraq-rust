@@ -25,6 +25,7 @@ fn start() -> (Server, SocketAddr) {
 fn configured(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_shanraq-http"));
     cmd.args(args)
+        .env_remove("SHANRAQ_HTTP_MAX_SESSIONS")
         .env("SHANRAQ_OPERATOR_TOKEN", OP)
         .env("SHANRAQ_READER_TOKEN", READER)
         .env("SHANRAQ_AUDITOR_TOKEN", AUDIT)
@@ -422,9 +423,41 @@ fn replicated_receipts_and_xml_references_survive_process_death() {
 
 #[test]
 fn interrupted_burst_recovers_every_ack_and_retries_uncertain_ids() {
-    let dir = std::env::temp_dir().join(format!("shanraq-burst-{}", std::process::id()));
+    interrupted_burst(16, false);
+}
+
+#[test]
+fn full_session_burst_recovers_after_interruption() {
+    interrupted_burst(64, true);
+}
+
+#[test]
+fn explicit_burst_limit_recovers_after_interruption() {
+    interrupted_burst(128, true);
+}
+
+#[test]
+fn rejects_invalid_session_limits() {
+    for (keep, limit) in [("0", "128"), ("1", "129"), ("1", "0")] {
+        let result = configured(&[])
+            .env("SHANRAQ_HTTP_KEEP_ALIVE", keep)
+            .env("SHANRAQ_HTTP_MAX_SESSIONS", limit)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("SHANRAQ_HTTP_MAX_SESSIONS"));
+    }
+}
+
+fn interrupted_burst(count: usize, sessions: bool) {
+    let dir = std::env::temp_dir().join(format!("shanraq-burst-{count}-{}", std::process::id()));
     let path = dir.to_str().unwrap();
-    let (server, addr) = start_with(&["--create", path, "burst"]);
+    let mut cmd = configured(&["--create", path, "burst"]);
+    cmd.env("SHANRAQ_HTTP_KEEP_ALIVE", if sessions { "1" } else { "0" });
+    if count == 128 {
+        cmd.env("SHANRAQ_HTTP_MAX_SESSIONS", "128");
+    }
+    let (server, addr) = start_cmd(&mut cmd);
     let payment = |i: usize| {
         FIRST
             .replace("PAY-001", &format!("PAY-{i}"))
@@ -433,7 +466,7 @@ fn interrupted_burst_recovers_every_ack_and_retries_uncertain_ids() {
     // Submit all requests before reading a single response. The other
     // requests may be absent, partly accepted, or committed on restart.
     let mut sockets = Vec::new();
-    for i in 1..=16 {
+    for i in 1..=count {
         let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(6)))
@@ -451,7 +484,7 @@ fn interrupted_burst_recovers_every_ack_and_retries_uncertain_ids() {
     assert_eq!(ack["id"], "PAY-1");
     let (server, addr) = start_with(&["--open", path, "burst"]);
     let mut seen = std::collections::BTreeSet::new();
-    for i in 1..=16 {
+    for i in 1..=count {
         let xml = XML
             .replace("-001", &format!("-{i}"))
             .replace("250.00", "0.01");
@@ -469,12 +502,12 @@ fn interrupted_burst_recovers_every_ack_and_retries_uncertain_ids() {
         assert_eq!(receipt["from_after_minor"], 100000 - sequence);
         assert_eq!(receipt["to_after_minor"], 50000 + sequence);
     }
-    assert!(seen.into_iter().eq(1..=16));
+    assert!(seen.into_iter().eq(1..=count as u64));
     let balances = send(addr, "GET /v1/balances", "", "").1;
-    assert_eq!(balances["postings"], 16);
+    assert_eq!(balances["postings"], count);
     assert_eq!(
         balances["balances_minor"],
-        json!({"BANK-A":99984,"BANK-B":50016})
+        json!({"BANK-A":100000-count,"BANK-B":50000+count})
     );
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
