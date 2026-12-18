@@ -1,0 +1,29 @@
+# Financial benchmarks
+
+Measure the Rust library locally with synthetic USD amounts. Start in the workspace root on macOS or Linux with Rust 1.89+, Python 3.9+ and a writable local temporary directory. After the initial `cargo fetch --locked`, the runner uses the locked dependencies offline.
+
+```sh
+python3 benchmarks/run.py --smoke
+python3 benchmarks/run.py --rounds 9 > first.json
+python3 benchmarks/run.py --rounds 5 > repeat.json
+```
+
+Use a quiet, plugged-in machine. Record power policy, filesystem, CPU, Rust version and build settings. The runner invokes the release build once per series with two build jobs. It runs one worker at a time in a fresh temporary directory, rotates case order each round and exits without a report on any failed operation, invariant or child process. A smoke run checks the wiring only. Do not include it in statistics.
+
+| One measured operation | Timed per round | Warm-up | End check |
+| --- | ---: | ---: | --- |
+| ledger · one direct posting | 50,000 | 5,000 | Each balance after every posting and final journal length |
+| rtgs · one immediately funded order | 50,000 | 5,000 | Settled sequences, debit, credit and reconciliation |
+| queue · queue an unfunded payment, then fund it | 25,000 | 2,500 | Two postings per cycle, opening balances restored |
+| retry · replay a settled ID | 50,000 | 5,000 | The same receipt and only one original posting |
+| mirror · one funded RTGS order with synchronous storage | 128 | 16 | Reopen both files and verify the witness and closing balances |
+| reopen · replay a complete mirrored book | 128 | 16 | 126 postings, one hold, one queued instruction and the checkpoint |
+| failover · rebuild two new files from the standby | 128 | 16 | Same 128-command history, original witness and verified replacements |
+
+A new process starts each round. Cold means no untimed prefix. Warm means the same worker runs the prefix before timing. New payments use disjoint IDs across that boundary. The warm book has more history. Recovery reuses the same seed files, created in a separate process. Operating system caches remain intact. The cold round median describes the whole batch starting cold. See first_ns for the first operation. Neither metric includes process launch, initial account creation, the retry seed or file preparation.
+
+Throughput divides the timed operation count by monotonic elapsed time. Each latency includes input construction, the operation and immediate result checks. The loop also pays for timer reads and sample collection. Final reconciliation, sorting and JSON output are outside the timer. Local failover includes opening, replaying, copying, syncing, verifying and closing files. It excludes incident detection, choosing a leader, network delays and traffic switching. The mirror uses two data file syncs and one witness sync per payment. Device power-loss behavior has not been established.
+
+Each JSON case retains every round, including elapsed time, first call, nearest-rank p50/p95/p99, maximum latency and peak process RSS in bytes from wait4. RSS includes harness, warm-up, history, samples and verification. It is not allocation per transfer. Summary rates and latency percentiles are medians of round values. A combined report concatenates rounds by case before computing medians, averaging the middle pair for an even count. Never average the two series medians. Min and max cover all individual round rates. With only 128 samples, p99 is the second slowest call in the round. Report outliers separately for operational decisions.
+
+These measurements exclude HTTP, authentication, message parsing, external databases, cross-host replication and real payment networks. Operations have different semantics. Only compare runs with equivalent work and durability, keeping the source fingerprint and all rounds. No third-party engine runs in this suite.

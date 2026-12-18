@@ -1,0 +1,17 @@
+[package]
+name = "shanraq-recovery"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shanraq-core.workspace = true
+shanraq-ledger.workspace = true
+sha2 = "0.10.9"
+shanraq-rtgs = { path = "../shanraq-rtgs" }

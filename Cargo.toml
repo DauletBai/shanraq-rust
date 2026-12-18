@@ -1,10 +1,14 @@
 [workspace]
 members = [
+    "benchmarks",
     "crates/shanraq-core",
     "crates/shanraq-runtime",
     "examples/shanraq-http",
     "crates/shanraq-money",
     "crates/shanraq-ledger",
+    "crates/shanraq-payments",
+    "crates/shanraq-rtgs",
+    "crates/shanraq-recovery",
     "crates/shanraq-journal",
     "crates/shanraq-security",
     "crates/shanraq-iso20022",

@@ -338,6 +338,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shanraq-bench"
+version = "0.1.0"
+dependencies = [
+ "shanraq-core",
+ "shanraq-ledger",
+ "shanraq-recovery",
+ "shanraq-rtgs",
+]
+
+[[package]]
 name = "shanraq-core"
 version = "0.1.0"
 dependencies = [
@@ -368,6 +378,7 @@ dependencies = [
  "roxmltree",
  "shanraq-core",
  "shanraq-ledger",
+ "shanraq-payments",
  "shanraq-runtime",
  "shanraq-security",
  "time",
@@ -392,6 +403,33 @@ dependencies = [
 [[package]]
 name = "shanraq-money"
 version = "0.1.0"
+
+[[package]]
+name = "shanraq-payments"
+version = "0.1.0"
+dependencies = [
+ "shanraq-core",
+ "shanraq-ledger",
+]
+
+[[package]]
+name = "shanraq-recovery"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "shanraq-core",
+ "shanraq-ledger",
+ "shanraq-rtgs",
+]
+
+[[package]]
+name = "shanraq-rtgs"
+version = "0.1.0"
+dependencies = [
+ "shanraq-core",
+ "shanraq-ledger",
+ "shanraq-payments",
+]
 
 [[package]]
 name = "shanraq-rtgs-demo"

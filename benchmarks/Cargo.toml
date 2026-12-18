@@ -1,0 +1,17 @@
+[package]
+name = "shanraq-bench"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shanraq-core.workspace = true
+shanraq-ledger.workspace = true
+shanraq-rtgs = { path = "../crates/shanraq-rtgs" }
+shanraq-recovery = { path = "../crates/shanraq-recovery" }

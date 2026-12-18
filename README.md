@@ -53,6 +53,53 @@ The goal is to make a balance reproducible from an opening state and an ordered 
 - **Replay** uses the settled ID, sender, receiver, currency and amount. Identical retries return the original entry with historical balances, even at capacity. A changed instruction under a settled ID conflicts. Rejection reserves no ID.
 - **Commit** runs a supplied persistence callback only for a new, validated entry, before publishing the balances, replay index or journal entry. An error leaves the in-memory state unchanged. Callers must resolve ambiguous storage errors before retrying.
 
+## RTGS business day
+
+The [shanraq-rtgs](crates/shanraq-rtgs) crate adds a bounded, single-writer business day over the payment engine. Run a three-bank example with fictional USD balances. It prints six CSV rows, including the closing reconciliation.
+
+```sh
+cargo run --locked --offline -p shanraq-rtgs --example business_day
+cargo test --locked --offline -p shanraq-rtgs
+```
+
+Bank A opens with USD 100.00. A normal payment of USD 300.00 and an urgent payment of USD 150.00 wait for funds. After Bank C sends USD 200.00 to A, the urgent payment settles first. A further USD 150.00 from B funds the normal payment. At cutoff a final USD 50.00 instruction expires. Four separate postings leave A with USD 0.00, B with USD 650.00 and C with USD 350.00.
+
+## Financial performance
+
+Run `python3 benchmarks/run.py --rounds 9` on macOS or Linux to measure seven local workloads in fresh and warmed processes. The [benchmark guide](benchmarks/README.md) defines each operation, how to reproduce the measurements and what peak memory includes. The [published results](https://shanraq.com/rust#benchmarks) separate in-memory postings, synchronous writes and recovery.
+
+## High availability and disaster recovery drill
+
+The optional [shanraq-recovery](crates/shanraq-recovery) adapter mirrors local RTGS commands and maintains a separate commit log. It recovers queues, holds, retry identities and the cutoff. Run the drill with a fresh private directory.
+
+```sh
+cargo run --locked --offline -p shanraq-recovery --example failover -- "$(mktemp -d)"
+```
+
+A standby file replaces a lost primary through an explicit operator action. The example retries a USD 700 payment and restores a closed backup. Both checks must show a single posting. Keep the latest checkpoint independently and fence old writers before offline restoration.
+
+## Payment reservations and settlement
+
+Use `shanraq-payments` when the decision to settle comes after the instruction arrives. The engine owns one in-memory ledger and accepts one command at a time. Run this offline example to parse the synthetic pacs.009 fixture, reserve KZT 250.00 and replay the reservation in a second engine to compare two possible decisions.
+
+```sh
+cargo run --locked --offline -p shanraq-iso20022 --example lifecycle
+cargo test --locked --offline -p shanraq-payments
+```
+
+| Decision | A booked | A reserved | A available | B booked | Postings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Await decision | 1,000.00 | 250.00 | 750.00 | 500.00 | 0 |
+| Settle | 750.00 | 0.00 | 750.00 | 750.00 | 1 |
+| Cancel instead | 1,000.00 | 0.00 | 1,000.00 | 500.00 | 0 |
+
+- `Engine::new(opening, limit)` fixes the accounts and bounds the number of accepted IDs. Each ID can produce at most two events and one posting. Cancelled IDs still occupy a slot. Decisions and retries remain available at the limit.
+- `reserve(transfer)` checks available funds and space for pending credits in the receiving balance. Incoming money becomes spendable only after settlement. A rejected reservation leaves no hold or ID. An exact retry returns the current status. Changing the accounts, amount or currency under a known ID fails.
+- `settle(id)` posts both legs once. `cancel(id)` releases the holds without a posting. The first successful decision is final. Repeating it returns the same result. The opposite decision fails.
+- `Engine::rebuild(opening, limit, events)` recomputes pending holds, decisions and historical balances from a complete trusted event list. A posting journal alone omits pending and cancelled payments. The event list is volatile and has no authentication or rollback protection.
+
+The example uses the transaction ID and both fictional bank identifiers from the fixture. It does not authorize callers, track XML message references or send status reports. The HTTP sandbox continues to post immediately through its own authorized runtime. Do not combine the two independent ledgers for the same accounts.
+
 ## File journal and recovery
 
 Use a fresh path in a private local directory for the restart example. It computes a fee of 125 basis points on USD 100.00, posts USD 1.25 and verifies the same ID after reopening.
@@ -105,7 +152,7 @@ The example signs the book ID, posting count and final digest with Ed25519. It d
 
 ## Scope
 
-This educational prototype handles no real payments and connects to no payment networks. The HTTP sandbox and RTGS demo keep state in memory. Only the optional file journal persists accepted entries. There is no production authentication, replicated storage, regulated audit service or bank integration. Use synthetic data only.
+This educational prototype handles no real payments and connects to no payment networks. The HTTP sandbox and RTGS demo keep state in memory. The optional file journal persists postings. The separate RTGS recovery adapter mirrors commands on a single host. There is no production authentication, multi-host consensus, regulated audit service or bank integration. Use synthetic data only.
 
 ## License
 

@@ -23,3 +23,8 @@ jobs:
         run: |
           cargo run --locked --offline -p shanraq-rtgs-demo -- --csv
           cargo run --locked --offline -p shanraq-iso20022 --example exchange -- "$RUNNER_TEMP/reports"
+          cargo run --locked --offline -p shanraq-iso20022 --example lifecycle
+          cargo run --locked --offline -p shanraq-rtgs --example business_day
+          cargo run --locked --offline -p shanraq-recovery --example failover -- "$(mktemp -d)"
+      - name: Verify every financial benchmark scenario without a speed threshold
+        run: python3 benchmarks/run.py --smoke > "$RUNNER_TEMP/financial-smoke.json"
