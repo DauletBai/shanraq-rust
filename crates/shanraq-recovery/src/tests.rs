@@ -152,7 +152,7 @@ fn injected_write_failure_stops_reads_and_writes_until_recovery() {
     let mut d = BOOK.create(f).unwrap();
     d.reserve(tx("a", "A", "B", 20)).unwrap();
     let mark = d.checkpoint().unwrap();
-    d.standby = File::open(f.standby).unwrap(); // Inject a read-only descriptor.
+    *d.standby = File::open(f.standby).unwrap(); // Inject a read-only descriptor.
     assert!(matches!(d.confirm("a"), Err(Error::Uncertain(_))));
     assert!(matches!(d.day(), Err(Error::RecoveryRequired)));
     assert!(d.checkpoint().is_err());
@@ -432,7 +432,7 @@ fn bounded_writer_routes_receipts_and_suppresses_uncertain_replies() {
     let x = put("x");
     let y = put("y");
     drop(send);
-    d.witness = File::open(f.witness).unwrap();
+    *d.witness = File::open(f.witness).unwrap();
     assert!(matches!(
         d.commit_next(&recv, 8, Duration::ZERO),
         Err(Error::Uncertain(_))
@@ -565,4 +565,29 @@ fn bounded_speculative_suffix_only_recovers_witnessed_prefix() {
         book.failover(files(&t.paths("extra")), f.primary, mark)
             .is_err()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_with_duplicate_descriptors_still_open() {
+    let t = Temp::new("inherited");
+    let paths = t.paths("orig");
+    let f = files(&paths);
+    let writer = BOOK.create(f).unwrap();
+    let mark = writer.checkpoint().unwrap();
+    let inherited = [
+        writer.primary.try_clone().unwrap(),
+        writer.standby.try_clone().unwrap(),
+        writer.witness.try_clone().unwrap(),
+    ];
+    assert!(
+        matches!(BOOK.open(f, mark), Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    drop(writer);
+    let reopened = BOOK.open(f, mark).unwrap();
+    drop(inherited);
+    assert!(
+        matches!(BOOK.open(f, mark), Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(reopened.checkpoint().unwrap(), mark);
 }

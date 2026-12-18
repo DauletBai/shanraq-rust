@@ -69,7 +69,7 @@ fn chain(prev: Digest32, request: &Request) -> Digest32 {
 /// A voter has no authority to settle on its own. Never initialize a new
 /// journal in place of a missing voter. Reopen only its original log.
 pub struct Voter {
-    file: File,
+    file: storage::LockedFile,
     id: u8,
     seed: Digest32,
     ballot: u64,

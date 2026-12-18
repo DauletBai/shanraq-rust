@@ -112,9 +112,9 @@ impl Book<'_> {
 pub struct MirroredDay {
     day: Day,
     head: Checkpoint,
-    primary: File,
-    standby: File,
-    witness: File,
+    primary: storage::LockedFile,
+    standby: storage::LockedFile,
+    witness: storage::LockedFile,
     disabled: bool,
 }
 

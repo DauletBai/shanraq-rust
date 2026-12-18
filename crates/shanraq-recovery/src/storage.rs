@@ -13,7 +13,31 @@ pub struct Files<'a> {
     pub standby: &'a Path,
 }
 
-pub(super) fn writer(path: &Path, create: bool) -> Result<File, Error> {
+// Release the lock when its owner finishes, even if a concurrent process
+// launch temporarily inherited a duplicate of the underlying descriptor.
+pub(super) struct LockedFile(File);
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn writer(path: &Path, create: bool) -> Result<LockedFile, Error> {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -22,15 +46,17 @@ pub(super) fn writer(path: &Path, create: bool) -> Result<File, Error> {
     }
     let file = opts.read(true).append(true).create_new(create).open(path)?;
     file.try_lock().map_err(io::Error::from)?;
+    let file = LockedFile(file);
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidData);
     }
     Ok(file)
 }
 
-fn reader(path: &Path) -> Result<File, Error> {
+fn reader(path: &Path) -> Result<LockedFile, Error> {
     let file = File::open(path)?;
     file.try_lock_shared().map_err(io::Error::from)?;
+    let file = LockedFile(file);
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidData);
     }
@@ -258,11 +284,11 @@ impl Book<'_> {
     }
 }
 
-fn copy_prefix(src: &mut File, path: &Path, head: Checkpoint) -> Result<File, Error> {
+fn copy_prefix(src: &mut File, path: &Path, head: Checkpoint) -> Result<LockedFile, Error> {
     let mut dst = writer(path, true)?;
     src.rewind()?;
     let size = length(head.commands)?;
-    if io::copy(&mut src.take(size), &mut dst)? != size {
+    if io::copy(&mut src.take(size), &mut *dst)? != size {
         return Err(Error::InvalidData);
     }
     sync(&dst, path)?;
