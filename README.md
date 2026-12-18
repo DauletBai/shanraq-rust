@@ -1,5 +1,7 @@
 # Shanraq Rust
 
+[![Shanraq Rust CI](https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml) · [MIT License](LICENSE)
+
 A small Rust foundation for exploring central bank settlement and commercial bank participation. The first local example models real-time gross settlement (RTGS) by processing each instruction individually and immediately against synthetic balances.
 
 Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settlement walkthrough](https://shanraq.com/examples/settlement). Use synthetic data only. This research prototype does not process live payments.
@@ -93,3 +95,7 @@ The example signs the book ID, posting count and final digest with Ed25519. It d
 ## Scope
 
 This educational prototype handles no real payments and connects to no payment networks. The HTTP sandbox and RTGS demo keep state in memory. Only the optional file journal persists accepted entries. There is no production authentication, replicated storage, regulated audit service or bank integration. Use synthetic data only.
+
+## License
+
+The core, adapters, examples and documentation in this repository are available under the [MIT License](LICENSE). Future commercial modules and plugins will be distributed separately.

@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
 publish = false
+license = "MIT"
+repository = "https://github.com/DauletBai/shanraq-rust"
 
 [workspace.dependencies]
 shanraq-core = { path = "crates/shanraq-core" }

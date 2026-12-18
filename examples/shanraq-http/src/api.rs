@@ -170,12 +170,15 @@ impl Sandbox {
                 let bytes = parsed.as_deref().unwrap_or_default();
                 match self.access(|s| s.submit(token, bytes)) {
                     Ok(report) => response(StatusCode::OK, "application/xml", report.xml),
-                    Err(Error::Invalid) => parsed.err().unwrap_or_else(|| {
-                        failure(
-                            StatusCode::BAD_REQUEST,
-                            "invalid pacs.009 profile or unknown institution",
-                        )
-                    }),
+                    Err(Error::Invalid) => parsed
+                        .err()
+                        .map(|(code, message)| failure(code, &message))
+                        .unwrap_or_else(|| {
+                            failure(
+                                StatusCode::BAD_REQUEST,
+                                "invalid pacs.009 profile or unknown institution",
+                            )
+                        }),
                     Err(e) => rejected(e),
                 }
             }
@@ -211,7 +214,7 @@ impl Sandbox {
                         }),
                     ),
                     Err(Error::Invalid) => match parsed {
-                        Err(reason) => reason,
+                        Err((code, message)) => failure(code, &message),
                         Ok(_) if payment.is_some() => {
                             failure(StatusCode::UNPROCESSABLE_ENTITY, "expected KZT")
                         }
@@ -244,24 +247,24 @@ async fn read_body(
     body: Incoming,
     media: &'static str,
     limit: usize,
-) -> Result<Bytes, Reply> {
+) -> Result<Bytes, (StatusCode, String)> {
     if headers
         .get_all(header::CONTENT_TYPE)
         .iter()
         .ne([&HeaderValue::from_static(media)])
         || headers.contains_key(header::CONTENT_ENCODING)
     {
-        return Err(failure(
+        return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            &format!("expected {media}"),
+            format!("expected {media}"),
         ));
     }
     if headers.contains_key(header::TRANSFER_ENCODING)
         || !headers.contains_key(header::CONTENT_LENGTH)
     {
-        return Err(failure(
+        return Err((
             StatusCode::LENGTH_REQUIRED,
-            "send a fixed-length body",
+            "send a fixed-length body".into(),
         ));
     }
     if body
@@ -269,14 +272,14 @@ async fn read_body(
         .upper()
         .is_none_or(|size| size > limit as u64)
     {
-        return Err(failure(
+        return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            &format!("body exceeds {limit} bytes"),
+            format!("body exceeds {limit} bytes"),
         ));
     }
     Limited::new(body, limit)
         .collect()
         .await
         .map(|data| data.to_bytes())
-        .map_err(|_| failure(StatusCode::BAD_REQUEST, "invalid request body"))
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid request body".into()))
 }
