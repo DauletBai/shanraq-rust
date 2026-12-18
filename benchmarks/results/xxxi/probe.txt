@@ -1,0 +1,4 @@
+size 0, allocations 0, allocated bytes 0
+size 1, allocations 1, allocated bytes 128
+size 128, allocations 1, allocated bytes 128
+size 65536, allocations 1, allocated bytes 128
