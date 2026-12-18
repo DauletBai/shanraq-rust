@@ -19,7 +19,7 @@ Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settleme
 
 [Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) on synthetic JSON requests and authenticated payments. The [local HTTP sandbox](examples/shanraq-http/README.md#select-a-transport) also offers an experimental HTTP/1.1 transport. Run the [six-way comparison](benchmarks/cross/README.md#native-transport) to keep the Hyper-backed Shanraq control in the same series. Use the [keep-alive comparison](benchmarks/cross/README.md#persistent-connections) to test socket reuse with up to 64 clients. The [separate benchmark workspace](benchmarks/cross/README.md) uses Rust 1.99 with a pinned dependency graph for Shanraq, Hyper, Axum, Laravel Rust and Actix Web.
 
-[Benchmark archive](benchmarks/results) · Inspect all six HTTP adapters, the paired writer comparison and raw timings from stages XXIX–XXXIII. The latest series ran on battery power with Low Power Mode off.
+[Benchmark archive](benchmarks/results) · Inspect all six HTTP adapters, paired writer and response delivery comparisons and raw timings from stages XXIX–XXXIV. The latest series ran on battery power with Low Power Mode off.
 
 ## Run offline
 
