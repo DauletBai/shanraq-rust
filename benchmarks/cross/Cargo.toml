@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "shanraq-cross"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+actix-web = { version = "=4.24.2", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio","service"] }
+tokio = { version = "1", features = ["rt","macros","net","time","sync"] }
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shanraq-http = { path = "../../examples/shanraq-http" }

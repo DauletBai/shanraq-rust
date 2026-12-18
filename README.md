@@ -17,6 +17,8 @@ A small Rust foundation for exploring central bank settlement and commercial ban
 
 Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settlement walkthrough](https://shanraq.com/examples/settlement). Use synthetic data only. This research prototype does not process live payments.
 
+[Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) on synthetic JSON requests and authenticated payments. The [separate benchmark workspace](benchmarks/cross/README.md) uses Rust 1.99 with a pinned dependency graph for Shanraq, Hyper, Axum, Laravel Rust and Actix Web.
+
 ## Run offline
 
 Use Rust 1.89 or newer for the full workspace (edition 2024). The optional file journal uses standard file locking and SHA-256. The core, money, in-memory ledger, runtime and RTGS example still target Rust 1.86. The optional [HTTP sandbox](examples/shanraq-http/README.md) adds Hyper, Tokio, Serde and the security crate. Building ring for the signature examples requires a C toolchain. For a fresh checkout, run `cargo fetch --locked` once before full offline testing.
@@ -104,7 +106,7 @@ cargo test --locked --offline -p shanraq-payments
 - `settle(id)` posts both legs once. `cancel(id)` releases the holds without a posting. The first successful decision is final. Repeating it returns the same result. The opposite decision fails.
 - `Engine::rebuild(opening, limit, events)` recomputes pending holds, decisions and historical balances from a complete trusted event list. A posting journal alone omits pending and cancelled payments. The event list is volatile and has no authentication or rollback protection.
 
-The example uses the transaction ID and both fictional bank identifiers from the fixture. It does not authorize callers, track XML message references or send status reports. The HTTP sandbox continues to post immediately through its own authorized runtime. Do not combine the two independent ledgers for the same accounts.
+The example uses the transaction ID and both fictional bank identifiers from the fixture. It does not authorize callers, track XML message references or send status reports. The HTTP sandbox posts immediately through an authorized settlement service. Do not combine the two independent ledgers for the same accounts.
 
 ## File journal and recovery
 
@@ -127,7 +129,7 @@ For rollback detection, keep the result of `checkpoint()` independently in trust
 
 Identifiers are limited to 64 bytes in the runtime. The posting limit bounds retained entries and their replay index. New instructions at capacity return `JournalFull`. Retries still resolve against the original posting. A capacity limit alone cannot bound total process memory.
 
-Follow the [sandbox instructions](examples/shanraq-http/README.md) to start HTTP/1 with three distinct credentials. Each process has a fresh signing identity, in-memory runtime and audit history. The web walkthrough uses only recorded output.
+Follow the [sandbox instructions](examples/shanraq-http/README.md) to start HTTP/1 with three distinct credentials. Each process has a fresh signing identity and audit history. The default session keeps payments in memory. The web walkthrough uses only recorded output.
 
 ## ISO 20022 messaging
 
@@ -137,6 +139,10 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
+## Leader snapshots
+
+A standby can restore the settlement day from a [verified image](crates/shanraq-recovery/CONSENSUS.md#verified-leader-snapshots). Two voters must confirm the saved history in the new ballot. Only later slots need another vote. The full journal remains available for audit and full replay. Try the [snapshot drill](benchmarks/README.md#snapshot-recovery) with synthetic payments.
+
 ## Consensus I/O and recovery
 
 When voters share a disk, try `Pipeline::fixed(32)?.paced()` to finish one round before sending the next. All three voters still process each round concurrently. Use `catch_up_batched` to sync up to 128 missing commands together on a returning voter. See [recovery guarantees and limits](crates/shanraq-recovery/CONSENSUS.md#shared-storage-and-grouped-repair) and [repeat the comparison](benchmarks/README.md#consensus-io).
@@ -144,6 +150,22 @@ When voters share a disk, try `Pipeline::fixed(32)?.paced()` to finish one round
 ## Pipelined consensus and adaptive batching
 
 Use [submit_ready](crates/shanraq-recovery/CONSENSUS.md#pipelined-consensus) to overlap up to four ordered rounds across three voters. A reusable policy adapts the batch cap to ready demand. Fixed caps remain available for repeatable comparisons. The [pipeline benchmark](benchmarks/README.md#pipelined-consensus) measures steady and mixed bursts separately.
+
+## Unified financial transaction engine
+
+[shanraq-engine](crates/shanraq-engine) connects the authorized JSON and ISO 20022 service to a dedicated replicated RTGS day. Both formats use the same payment ID. An exact retry returns the original sequence and posting balances. A conflicting instruction cannot overwrite the entry. An unfunded instruction is rejected immediately and never enters the queue.
+
+Replicated HTTP sessions use [group commit](examples/shanraq-http/README.md#group-commit) by default. A single writer drains up to 16 ready requests without a collection delay. It checks account scope, duplicate IDs, XML references and cumulative funds before sending eligible payments to three local journals in parallel. Each receipt describes the balances immediately after its own posting. Reads fence the group.
+
+The HTTP writer now verifies a common prefix across three locked journals at restart. It can also [save and restore a verified snapshot](examples/shanraq-http/README.md#fast-restart). [Compare recovery modes](benchmarks/README.md#http-restart) on identical copies of a synthetic book.
+
+The observer reads committed entries by sequence from the same journal. Consumers track their own position per book. There is no external delivery worker. On loss of quorum, stop and recover before reading balances or retrying an uncertain payment. [Run the restart drill](examples/shanraq-http/README.md#replicated-session) or run `cargo test --locked --offline -p shanraq-engine` to exercise quorum loss and snapshot recovery.
+
+The [HTTP benchmark and stress drill](benchmarks/README.md#unified-transaction-engine) compare 1, 4 and 16 clients against both backends. Run `python3 benchmarks/engine.py --smoke` to check the setup. New payments, cross-format retries and process recovery have separate timings.
+
+### Distributed HTTP payments
+
+The optional [private voter example](examples/shanraq-http/README.md#private-voters) connects the loopback payment API to three journal processes over mutually authenticated TLS. [Run the payment drill](benchmarks/README.md#distributed-http) to compare ready groups with individual commits under delay, lose a majority and recover the same book. The default test uses a single machine. The [quorum latency comparison](benchmarks/README.md#quorum-latency) measures client receipt time and full round completion separately when a third response lags.
 
 ## Parallel replication and ready batches
 
@@ -198,7 +220,7 @@ The example signs the book ID, posting count and final digest with Ed25519. It d
 
 ## Scope
 
-This educational prototype handles no real payments and connects to no payment networks. The HTTP sandbox and RTGS demo keep state in memory. The optional file journal persists postings. The separate RTGS recovery adapter mirrors commands on a single host. There is no production authentication, multi-host consensus, regulated audit service or bank integration. Use synthetic data only.
+This educational prototype handles no real payments and connects to no payment networks. The RTGS demo and default HTTP session keep state in memory. The optional replicated sandbox uses three local journals. The optional file journal persists postings. The separate RTGS recovery adapter mirrors commands on a single host. There is no production authentication, independent fault isolation in the sandbox, regulated audit service or bank integration. Use synthetic data only.
 
 ## License
 

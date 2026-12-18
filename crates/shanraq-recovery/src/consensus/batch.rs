@@ -98,7 +98,7 @@ impl Coordinator {
         }
         let frames = self.frames(BATCH, &descriptor(&payload));
         let replies = net.broadcast_batch(frames, &payload);
-        self.collect(&frames, replies, BATCH)?;
+        self.collect_live(net, &frames, replies, BATCH)?;
         payload
             .as_chunks::<{ command::SIZE }>()
             .0

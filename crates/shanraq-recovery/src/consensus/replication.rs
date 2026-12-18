@@ -4,12 +4,28 @@ use super::*;
 impl Voter {
     // Compare ordered commands across voters, independent of local promises,
     // ballot numbers and the voter-specific on-disk integrity chain.
-    pub(super) fn prefix(&self, limit: usize) -> Vote {
-        let mut hash = Sha256::new()
-            .chain_update(b"shanraq-prefix-v1")
-            .chain_update(self.seed);
-        for (_, value) in self.votes.iter().take(limit) {
+    pub(super) fn prefix(&mut self, limit: usize) -> Vote {
+        // Cache just one hash state. Appends preserve it, while an overlapping
+        // ACCEPT invalidates it. Smaller repair probes do not evict it.
+        let end = limit.min(self.votes.len());
+        let (start, mut hash) = self
+            .prefix_cache
+            .as_ref()
+            .filter(|(len, _)| *len <= end)
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    0,
+                    Sha256::new()
+                        .chain_update(b"shanraq-prefix-v1")
+                        .chain_update(self.seed),
+                )
+            });
+        for (_, value) in &self.votes[start..end] {
             hash.update(value);
+        }
+        if self.prefix_cache.as_ref().is_none_or(|(len, _)| *len < end) {
+            self.prefix_cache = Some((end, hash.clone()));
         }
         let mut digest = EMPTY;
         digest[..32].copy_from_slice(&hash.finalize());

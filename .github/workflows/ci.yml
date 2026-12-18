@@ -41,3 +41,31 @@ jobs:
         run: python3 benchmarks/cluster.py --pipeline --smoke > "$RUNNER_TEMP/pipeline-smoke.json"
       - name: Check shared storage pacing and grouped voter repair
         run: python3 benchmarks/cluster.py --io --smoke > "$RUNNER_TEMP/io-smoke.json"
+      - name: Verify anchored recovery and compare with full replay
+        run: cargo run --locked --offline -p shanraq-recovery --example snapshot -- "$RUNNER_TEMP/snapshot-drill" 32 3 2 --baseline
+      - name: Verify unified HTTP payments, retries and restart
+        run: python3 benchmarks/engine.py --smoke > "$RUNNER_TEMP/engine-smoke.json"
+      - name: Check individual and grouped HTTP commits against the same workload
+        run: python3 benchmarks/engine.py --compare --smoke > "$RUNNER_TEMP/engine-commit-smoke.json"
+      - name: Check local recovery and anchored snapshots against full HTTP replay
+        run: python3 benchmarks/engine.py --recovery --smoke > "$RUNNER_TEMP/engine-recovery.json"
+      - name: Verify three-process HTTP settlement under delay and quorum loss
+        run: python3 benchmarks/distributed.py --smoke > "$RUNNER_TEMP/distributed-http.json"
+      - name: Check early quorum, full drain and recovery with an overlapping majority
+        run: python3 benchmarks/distributed.py --quorum --smoke > "$RUNNER_TEMP/quorum-http.json"
+
+  cross:
+    name: Matched Rust HTTP adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check adapter parity without ranking CI machines
+        working-directory: benchmarks/cross
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.99.0
+          cargo fetch --locked
+          python3 run.py --smoke > "$RUNNER_TEMP/cross-smoke.json"

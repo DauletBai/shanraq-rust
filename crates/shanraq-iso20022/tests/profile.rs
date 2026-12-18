@@ -235,3 +235,62 @@ fn only_success_reserves_ids_and_capacity_does_not_prevent_replay() {
         Error::Operation(shanraq_runtime::Error::Ledger(LedgerError::JournalFull))
     );
 }
+
+#[test]
+fn grouped_formats_keep_reference_ownership_and_audit_order() {
+    use shanraq_iso20022::{Answer, Input};
+    use shanraq_security::Instruction;
+    let mut s = engine(Kzt, 4);
+    let op = "a".repeat(64);
+    let token = Some(op.as_str());
+    let posted = Instruction {
+        id: "PAY-001",
+        from: "A",
+        to: "B",
+        amount: Money::from_minor(Kzt, 25000),
+    };
+    let conflict = INPUT.replace("PAY-001", "PAY-002");
+    let second = conflict.replace("MSG-001", "MSG-002");
+    let answers = s.submit_group(&[
+        (token, Input::Json(Some(posted))),
+        (token, Input::Xml(INPUT.as_bytes())),
+        (token, Input::Xml(conflict.as_bytes())),
+        (token, Input::Xml(second.as_bytes())),
+        (
+            token,
+            Input::Json(Some(Instruction {
+                id: "PAY-002",
+                ..posted
+            })),
+        ),
+    ]);
+    let mut replies = answers.into_iter().map(Result::unwrap);
+    let Answer::Json(first) = replies.next().unwrap() else {
+        panic!()
+    };
+    assert!(!first.replayed);
+    let Answer::Xml(replay) = replies.next().unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(replay.status, Status::Settled(r) if r.replayed && r.sequence==first.sequence)
+    );
+    let Answer::Xml(denied) = replies.next().unwrap() else {
+        panic!()
+    };
+    assert_eq!(denied.status, Status::Rejected(LedgerError::IdConflict));
+    let Answer::Xml(second) = replies.next().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(second.status,Status::Settled(r) if !r.replayed && r.sequence==2));
+    let Answer::Json(retry) = replies.next().unwrap() else {
+        panic!()
+    };
+    assert!(retry.replayed && retry.sequence == 2);
+    let audit = s.export(Some(&"c".repeat(64))).unwrap();
+    use Decision::*;
+    assert_eq!(
+        audit.events.iter().map(|e| e.decision).collect::<Vec<_>>(),
+        [Settled, Replayed, Conflict, Settled, Replayed, Exported]
+    );
+}

@@ -212,3 +212,6 @@ mod tests {
         assert_eq!(links.finish(b), [Some([1; 40 + command::SIZE]); 3]);
     }
 }
+
+mod quorum;
+pub use quorum::Quorum;

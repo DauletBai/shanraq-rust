@@ -101,6 +101,14 @@ impl Runtime {
         })
     }
 
+    pub fn posting(&self, sequence: usize) -> Result<Option<shanraq_ledger::JournalEntry>, Error> {
+        let ledger = self.lock()?;
+        Ok(sequence
+            .checked_sub(1)
+            .and_then(|i| ledger.journal().get(i))
+            .cloned())
+    }
+
     /// The pair and the journal length come from the same point in time.
     pub fn snapshot(&self, first: &str, second: &str) -> Result<Snapshot, Error> {
         Id::new(first)?;

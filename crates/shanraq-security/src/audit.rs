@@ -83,6 +83,7 @@ impl Attestation {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Balances,
+    Receipt,
     Transfer,
     Export,
 }

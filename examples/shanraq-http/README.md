@@ -1,10 +1,10 @@
 # Shanraq Rust local HTTP sandbox
 
-The sandbox serves synthetic accounts on IPv4 loopback. Keep it on a trusted development machine without port forwarding. Only the health route is public. There is no TLS, durable storage or payment network connection.
+The sandbox serves synthetic accounts on IPv4 loopback. Keep it on a trusted development machine without port forwarding. Only the health route is public. There is no TLS or payment network connection.
 
 | Grant | Allowed request |
 | --- | --- |
-| Observer | `GET /v1/balances` for the two synthetic accounts |
+| Observer | `GET /v1/balances` and `GET /v1/receipts/{sequence}` for the two synthetic accounts |
 | Operator A | `POST /v1/transfers` or `POST /v1/iso20022` from BANK-A to BANK-B, including exact retries |
 | Auditor | `GET /v1/audit` to export a signed window of decisions |
 
@@ -49,7 +49,65 @@ sandbox_request "$reader" "$BASE/v1/balances"
 
 The opening balances are 100000 and 50000 in minor units. The first transfer moves KZT 250.00 and leaves 75000 on each side. Replay the same request to verify that the sequence stays at 1. The receipt retains the balances at the time of posting. Read the balances endpoint for current values.
 
-After a lost response, retry with the exact same instruction and payment ID in the same process. A client timeout alone cannot establish whether a posting committed. Restarting discards all IDs and balances. Never infer cross-restart deduplication.
+After a lost response, retry with the exact same instruction and payment ID in the same process. A client timeout alone cannot establish whether a posting committed. In the default mode, restarting discards all IDs and balances.
+
+## Replicated session
+
+For a restart drill, use the startup block above with the following change to the binary invocation. Keep the three token assignments and use a new private directory for each synthetic day.
+
+```sh
+  "${CARGO_TARGET_DIR:-target}/debug/shanraq-http" --create "$work/voters" demo-day-01 >"$work/url" 2>"$work/key" &
+```
+
+Submit the sample transfer above. Read its original balances with the observer credential.
+
+```sh
+sandbox_request "$reader" "$BASE/v1/receipts/1"
+kill -INT "$server"
+wait "$server"
+SHANRAQ_OPERATOR_TOKEN="$operator" SHANRAQ_READER_TOKEN="$reader" \
+SHANRAQ_AUDITOR_TOKEN="$auditor" \
+  "${CARGO_TARGET_DIR:-target}/debug/shanraq-http" --open "$work/voters" demo-day-01 >"$work/url" 2>"$work/key" &
+server=$!
+```
+
+Wait for startup, refresh BASE and the public key from the new output files, then repeat the identical transfer. Expect HTTP 200, sequence 1 and `replayed: true`. The first receipt still describes the original posting. Start at sequence 1 and read consecutive receipts until HTTP 404. Track your own cursor per book.
+
+One writer locks three voter journals on the same host. Reopening needs all three files, the original book ID and matching opening state. A fresh campaign verifies the common prefix of all three logs and re-proposes only the remaining slots. If the decision is uncertain, reopen the original book and retry the same ID. Never substitute a fresh book. Audit decisions and signing keys remain process-local.
+
+
+## Fast restart
+
+Use `--open DIR BOOK` for normal recovery. Each journal is still read and validated in full. The writer reconstructs a temporary snapshot up to the last consecutive vote with the same ballot and command on all three voters. An incomplete vote ends that prefix. A fresh promise majority must verify the prefix before the writer can serve. Use `--full-replay DIR BOOK` to explicitly re-propose every slot instead.
+
+To save a portable state image, stop the server and run the following offline command in a private directory. It uses filesystem access, starts a fresh campaign and writes a new file. It never overwrites an existing image. The output contains the number of decided slots and the SHA-256 digest. Store both in a separate trusted location. Do not derive them from the image being checked.
+
+```sh
+bin="${CARGO_TARGET_DIR:-target}/debug/shanraq-http"
+"$bin" --snapshot "$work/voters" demo-day-01 "$work/day.img"
+```
+
+Set `slots` and `digest` from the trusted output. Start with the three original voter journals and the usual credentials.
+
+```sh
+SHANRAQ_OPERATOR_TOKEN="$operator" SHANRAQ_READER_TOKEN="$reader" \
+SHANRAQ_AUDITOR_TOKEN="$auditor" \
+  "$bin" --restore "$work/voters" demo-day-01 "$work/day.img" "$slots" "$digest"
+```
+
+A valid older image needs a new vote for each later slot. Slots include XML bindings and can outnumber postings. A wrong anchor, unreadable image or missing majority stops recovery. Investigate before choosing another mode. Neither snapshots nor local agreement protect against rollback of all journals. Keep independent backups.
+
+## Group commit
+
+Replicated sessions group adjacent ready payments by default. A single request proceeds immediately. To exercise the individual-write control, insert `--serial` before `--create` or `--open`. Both modes use the same book identity, journal format, role checks, audit policy and quorum size.
+
+One writer drains at most 16 ready requests at a time. A balance, receipt or audit read ends the current group. Each request keeps its own credential and outcome. Invalid inputs, repeated payment IDs, conflicting XML references and insufficient funds use ordered individual processing. An earlier credit may fund a later debit. The writer never queues an unfunded instruction for later settlement.
+
+For eligible groups, the active voters append independently replayable records and sync their journals in parallel. A verified majority must acknowledge the entire group before the writer returns any successful receipt. The writer joins the local tasks before processing the next group. After an uncertain vote, the writer refuses further settlements and reads of settlement state until recovery. A crash can leave a prefix. Reopen the same book and retry the original IDs.
+
+A request that times out before admission can be skipped. Once admitted, settlement can finish after the connection closes. Always resolve timeouts by checking the receipt or retrying the same instruction.
+
+## HTTP results
 
 | HTTP status for JSON requests | Meaning |
 | --- | --- |
@@ -77,7 +135,7 @@ Read the XML transaction status even on HTTP 200. The [local profile](../../crat
 
 ## Verify the audit trail offline
 
-Each export includes its own access event. Reports contain actor names, decisions, posting references, timestamps and instruction fingerprints. Raw credentials and transfer bodies are omitted. The audit covers decisions on the three protected operations. Health probes, rejected hosts, unsupported paths, query strings and connections dropped before a decision fall outside it.
+Each export includes its own access event. Reports contain actor names, decisions, posting references, timestamps and instruction fingerprints. Raw credentials and transfer bodies are omitted. The audit covers decisions on the protected operations. Health probes, rejected hosts, unsupported paths, query strings and connections dropped before a decision fall outside it.
 
 ```sh
 verify="${CARGO_TARGET_DIR:-target}/debug/examples/verify"
@@ -94,7 +152,7 @@ The first check requires a complete history from sequence one. For later windows
 
 ## Resource limits
 
-- One Tokio runtime thread and up to 16 active HTTP/1 connections. A full task set pauses acceptance. The operating system may queue other connections.
+- One Tokio runtime thread, one blocking writer, a 16-entry channel and up to 16 active HTTP/1 connections. Grouped writes use up to two additional scoped threads. A full task set pauses acceptance. The operating system may queue other connections.
 - One request per connection. The four-second deadline starts at acceptance and covers request processing and response delivery. A slow client can lose its connection without receiving an HTTP status.
 - Up to 32 headers, an 8192-byte HTTP/1 read buffer limit and body limits of 1,024 bytes for JSON and 8,192 bytes for XML.
 - Up to 1024 journal entries. Existing IDs remain available for retries when the journal fills. The example never silently evicts a posting.
@@ -102,3 +160,49 @@ The first check requires a complete history from sequence one. For later windows
 - Press Ctrl+C to stop acceptance and drain active requests within their remaining lifetimes.
 
 Run `cargo test --locked --offline -p shanraq-http -- --test-threads=1` to exercise local sockets and concurrent retries. Run `cargo test --locked --offline -p shanraq-runtime` for the posting limit and simultaneous debit tests.
+
+## Private voters
+
+Use this optional drill only with synthetic accounts on isolated test systems. The HTTP API still binds to loopback. The `cluster` feature adds a dedicated TLS listener per voter and a manual single-writer campaign. The four roles may share one host or run on separate private machines.
+
+Build on each host from the same revision. Use a fresh working directory per role, restrict access to its owner and keep credentials outside the repository.
+
+```sh
+cargo build --release --locked --offline -p shanraq-http --features cluster --bin shanraq-http
+bin="$PWD/target/release/shanraq-http"
+```
+
+Provision mutually authenticated TLS 1.3 as in the [consensus setup](../../crates/shanraq-recovery/CONSENSUS.md). All roles need the public trust root `ca.der`. Use separate DER leaf certificates and PKCS#8 DER private keys. A voter leaf has serverAuth and the DNS SAN `voter-I.shanraq.test` for its numeric ID I. Candidate leaves have clientAuth. Supply all three distinct public pins for each opposite role, including the two unused candidate IDs.
+
+| Working directory | Own identity | Peer certificates |
+| --- | --- | --- |
+| Voter I | voter-I.der and voter-I.key | candidate-0.der through candidate-2.der |
+| HTTP writer | candidate-0.der and candidate-0.key | voter-0.der through voter-2.der |
+
+Install only the private key of that role. Keep the CA signing key off all nodes. Restrict incoming connections to the writer over the private test link. Use explicit loopback or RFC 1918 IPv4 addresses. Change the example addresses to match the interfaces on your hosts. Each command below runs in its own voter directory on the corresponding machine.
+
+```sh
+"$bin" --voter 0 10.20.0.10:7400 new synthetic-01
+"$bin" --voter 1 10.20.0.11:7400 new synthetic-01
+"$bin" --voter 2 10.20.0.12:7400 new synthetic-01
+```
+
+From the writer directory, set the three token variables from [Start a local session](#start-a-local-session). The first argument after the book is a new positive ballot divisible by four for candidate 0. List voters in ID order.
+
+```sh
+SHANRAQ_OPERATOR_TOKEN="$operator" SHANRAQ_READER_TOKEN="$reader" \
+SHANRAQ_AUDITOR_TOKEN="$auditor" \
+  "$bin" --cluster synthetic-01 4 10.20.0.10:7400 10.20.0.11:7400 10.20.0.12:7400
+```
+
+Each campaign uses full network replay. Healthy voters sync their journal before replying. The writer waits for responses or failures from all active lanes with a one-second transport deadline. Two votes suffice in normal mode. A dropped voter stays excluded for that ballot. The writer stops serving settlement reads and writes after losing quorum. A missing reply can mean an unknown outcome.
+
+To recover, stop the old writer, start any stopped voter with `open` instead of `new` on its original journal, then campaign with a fresh higher ballot, for example 8 after 4. Retry the original IDs and verify balances. Never replace a missing journal with an empty file. HTTP audit history and its signing key are process-local. This drill excludes automatic leader election, membership changes and independent disaster recovery.
+
+The [benchmark](../../benchmarks/README.md#distributed-http) uses `--cluster-check` to require all three responses. Use a new, empty book for that test.
+
+### Quorum acknowledgements
+
+Replace `--cluster` with `--cluster-quorum` using the same arguments. The default remains wait-for-all. Campaign and replay complete before the writer enables early replies. For each new write, all active voters receive the same command or batch. A client can receive a receipt after two distinct authenticated acknowledgements for that exact request and ballot. Each voter syncs its journal before replying.
+
+The ordered lanes retain up to four outstanding third replies. The writer validates them as it advances and waits for the oldest when full. A failed late acknowledgement excludes that lane for this writer. A read waits for pending replies before checking the ballot. If a write loses its majority, recover with a fresh higher ballot before retrying the same ID. Use one transport for the entire ballot. The strict `--cluster-quorum-check` variant is for the [benchmark](../../benchmarks/README.md#quorum-latency) only. It rejects missing replies at the latest by the next read barrier.

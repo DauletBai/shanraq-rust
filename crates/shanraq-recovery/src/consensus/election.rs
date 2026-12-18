@@ -12,6 +12,7 @@ pub struct Election<'a> {
     quiet_since: Instant,
     observations: [Option<(u64, u64)>; 3],
     highest: u64,
+    snapshot: Option<(std::path::PathBuf, Snapshot)>,
     pub(super) leader: Option<Coordinator>,
 }
 
@@ -31,8 +32,25 @@ impl<'a> Election<'a> {
             quiet_since: now,
             observations: [None; 3],
             highest: 0,
+            snapshot: None,
             leader: None,
         })
+    }
+
+    /// Configure the trusted local image for future campaigns. Pass None to
+    /// explicitly select full replay. An unreadable image never silently falls back.
+    pub fn set_snapshot(&mut self, image: Option<(&Path, Snapshot)>) {
+        self.snapshot = image.map(|(path, anchor)| (path.to_owned(), anchor));
+    }
+
+    /// Retain the returned anchor independently before configuring any standby.
+    pub fn snapshot(&mut self, net: &mut impl Transport, path: &Path) -> Result<Snapshot, Fault> {
+        let leader = self.leader.as_mut().ok_or(Fault::NoQuorum)?;
+        let result = leader.snapshot(net, path);
+        if !leader.active.contains(&true) {
+            self.leader = None;
+        }
+        result
     }
 
     /// A local role snapshot only. A higher ballot may already have fenced it.
@@ -94,7 +112,13 @@ impl<'a> Election<'a> {
             .checked_add(4 + u64::from(self.id))
             .ok_or(Fault::Inconsistent)?;
         self.highest = ballot;
-        match Coordinator::campaign(self.book, ballot, net) {
+        let attempt = match &self.snapshot {
+            Some((path, anchor)) => {
+                Coordinator::campaign_from_snapshot(self.book, ballot, net, path, *anchor)
+            }
+            None => Coordinator::campaign(self.book, ballot, net),
+        };
+        match attempt {
             Ok(leader) => {
                 self.leader = Some(leader);
                 Ok(true)

@@ -19,15 +19,21 @@ impl Drop for Server {
 }
 
 fn start() -> (Server, SocketAddr) {
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_shanraq-http"))
-            .env("SHANRAQ_OPERATOR_TOKEN", OP)
-            .env("SHANRAQ_READER_TOKEN", READER)
-            .env("SHANRAQ_AUDITOR_TOKEN", AUDIT)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    start_with(&[])
+}
+
+fn configured(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shanraq-http"));
+    cmd.args(args)
+        .env("SHANRAQ_OPERATOR_TOKEN", OP)
+        .env("SHANRAQ_READER_TOKEN", READER)
+        .env("SHANRAQ_AUDITOR_TOKEN", AUDIT)
+        .stdout(Stdio::piped());
+    cmd
+}
+
+fn start_with(args: &[&str]) -> (Server, SocketAddr) {
+    let mut server = Server(configured(args).spawn().unwrap());
     let mut address = String::new();
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut address)
@@ -302,4 +308,255 @@ fn xml_and_json_share_one_posting_under_contention() {
         view["balances_minor"],
         json!({"BANK-A":75000,"BANK-B":75000})
     );
+}
+
+#[test]
+fn replicated_receipts_and_xml_references_survive_process_death() {
+    let dir = std::env::temp_dir().join(format!("shanraq-unified-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let create = ["--create", path, "day-a"];
+    let open = ["--open", path, "day-a"];
+    let (server, addr) = start_with(&create);
+    let denied = |args: &[&str]| {
+        let mut child = configured(args).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        if !line.is_empty() {
+            let _ = child.kill();
+        }
+        assert!(!child.wait().unwrap().success() && line.is_empty());
+    };
+    denied(&create);
+    denied(&open);
+    let receipt = |a, token: &str, n| {
+        request(
+            a,
+            &format!("GET /v1/receipts/{n}"),
+            &format!("Authorization: Bearer {token}\r\n"),
+            "",
+        )
+    };
+    assert_eq!(receipt(addr, READER, 1).0, 404);
+    assert_eq!(submit_xml(addr, READER, XML).0, 403);
+    assert_eq!(
+        send(addr, POST, JSON, &FIRST.replace("25000", "100001")).0,
+        422
+    );
+    assert_eq!(send(addr, POST, JSON, FIRST).0, 201);
+    assert_eq!(receipt(addr, OP, 1).0, 403);
+    let original = receipt(addr, READER, 1);
+    assert_eq!(original.0, 200);
+    assert_eq!(original.1["from_after_minor"], 75000);
+    drop(server);
+    let (server, addr) = start_with(&open);
+    assert_eq!(send(addr, POST, JSON, FIRST).0, 200);
+    assert!(
+        submit_xml(addr, OP, XML)
+            .1
+            .as_str()
+            .unwrap()
+            .contains("ACSC")
+    );
+    let second = XML
+        .replace("MSG-001", "MSG-002")
+        .replace("PAY-001", "PAY-002");
+    assert!(
+        submit_xml(addr, OP, &second)
+            .1
+            .as_str()
+            .unwrap()
+            .contains("ACSC")
+    );
+    drop(server);
+    denied(&["--open", path, "wrong-day"]);
+    let (server, addr) = start_with(&open);
+    let size = || dir.join("voter-0.journal").metadata().unwrap().len();
+    let before = size();
+    assert_eq!(receipt(addr, READER, 1), original);
+    assert_eq!(receipt(addr, READER, 2).1["id"], "PAY-002");
+    assert_eq!(receipt(addr, READER, 3).0, 404);
+    for changed in [
+        XML.replace("MSG-001", "MSG-003"),
+        XML.replace("E2E-001", "changed"),
+        XML.replace("PAY-001", "PAY-003"),
+    ] {
+        assert!(
+            submit_xml(addr, OP, &changed)
+                .1
+                .as_str()
+                .unwrap()
+                .contains("AM05")
+        );
+    }
+    assert_eq!(send(addr, POST, JSON, &FIRST.replace("25000", "2")).0, 409);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                assert!(
+                    submit_xml(addr, OP, XML)
+                        .1
+                        .as_str()
+                        .unwrap()
+                        .contains("ACSC")
+                )
+            });
+            s.spawn(|| assert_eq!(send(addr, POST, JSON, &FIRST.replace("001", "002")).0, 200));
+        }
+    });
+    assert_eq!(size(), before);
+    let balances = send(addr, "GET /v1/balances", "", "").1;
+    assert_eq!(balances["postings"], 2);
+    assert_eq!(balances["balances_minor"]["BANK-A"], 50000);
+    drop(server);
+    std::fs::remove_file(dir.join("voter-2.journal")).unwrap();
+    denied(&open);
+    assert!(!dir.join("voter-2.journal").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interrupted_burst_recovers_every_ack_and_retries_uncertain_ids() {
+    let dir = std::env::temp_dir().join(format!("shanraq-burst-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let (server, addr) = start_with(&["--create", path, "burst"]);
+    let payment = |i: usize| {
+        FIRST
+            .replace("PAY-001", &format!("PAY-{i}"))
+            .replace("25000", "1")
+    };
+    // Submit all requests before reading a single response. The other
+    // requests may be absent, partly accepted, or committed on restart.
+    let mut sockets = Vec::new();
+    for i in 1..=16 {
+        let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let body = payment(i);
+        write!(socket,"{POST} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OP}\r\n{JSON}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        sockets.push(socket);
+    }
+    let mut response = String::new();
+    sockets[0].read_to_string(&mut response).unwrap();
+    drop(server);
+    drop(sockets);
+    assert!(response.starts_with("HTTP/1.1 201"));
+    let ack: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(ack["id"], "PAY-1");
+    let (server, addr) = start_with(&["--open", path, "burst"]);
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 1..=16 {
+        let xml = XML
+            .replace("-001", &format!("-{i}"))
+            .replace("250.00", "0.01");
+        let (code, report) = submit_xml(addr, OP, &xml);
+        assert_eq!(code, 200);
+        assert!(report.as_str().unwrap().contains("<TxSts>ACSC</TxSts>"));
+        let (code, receipt) = send(addr, POST, JSON, &payment(i));
+        assert_eq!(code, 200);
+        assert_eq!(receipt["replayed"], true);
+        if i == 1 {
+            assert_eq!(receipt["sequence"], ack["sequence"]);
+        }
+        let sequence = receipt["sequence"].as_u64().unwrap();
+        assert!(seen.insert(sequence));
+        assert_eq!(receipt["from_after_minor"], 100000 - sequence);
+        assert_eq!(receipt["to_after_minor"], 50000 + sequence);
+    }
+    assert!(seen.into_iter().eq(1..=16));
+    let balances = send(addr, "GET /v1/balances", "", "").1;
+    assert_eq!(balances["postings"], 16);
+    assert_eq!(
+        balances["balances_minor"],
+        json!({"BANK-A":99984,"BANK-B":50016})
+    );
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn anchored_http_restart_checks_file_before_voting_and_recovers_tail() {
+    let dir = std::env::temp_dir().join(format!("shanraq-http-snapshot-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let image = dir.join("prefix.img");
+    let file = image.to_str().unwrap();
+    let export = ["--snapshot", path, "day", file];
+    let (server, addr) = start_with(&["--create", path, "day"]);
+    assert_eq!(send(addr, POST, JSON, FIRST).0, 201);
+    assert!(
+        submit_xml(addr, OP, XML)
+            .1
+            .as_str()
+            .unwrap()
+            .contains("ACSC")
+    );
+    assert!(!configured(&export).output().unwrap().status.success());
+    drop(server);
+    let out = configured(&export).output().unwrap();
+    assert!(out.status.success());
+    let anchor = String::from_utf8(out.stdout).unwrap();
+    let (slots, hash) = anchor.trim().split_once(' ').unwrap();
+    assert_eq!(slots, "2"); // one posting and an XML binding
+    let original = std::fs::read(&image).unwrap();
+    assert!(!configured(&export).output().unwrap().status.success());
+    assert_eq!(std::fs::read(&image).unwrap(), original);
+    let (server, addr) = start_with(&["--open", path, "day"]);
+    let second = FIRST.replace("001", "002");
+    assert_eq!(send(addr, POST, JSON, &second).0, 201);
+    drop(server);
+    let sizes = || {
+        (0..3)
+            .map(|i| {
+                dir.join(format!("voter-{i}.journal"))
+                    .metadata()
+                    .unwrap()
+                    .len()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = sizes();
+    let reject = |slots: &str, hash: &str| {
+        let mut server = Server(
+            configured(&["--restore", path, "day", file, slots, hash])
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.is_empty() && !server.0.wait().unwrap().success());
+        assert_eq!(before, sizes());
+    };
+    reject("1", hash);
+    reject(slots, "0");
+    reject(slots, &"0".repeat(64));
+    std::fs::write(&image, &original[..original.len() - 1]).unwrap();
+    reject(slots, hash);
+    let mut damaged = original.clone();
+    damaged[48] ^= 1;
+    std::fs::write(&image, damaged).unwrap();
+    reject(slots, hash);
+    std::fs::write(&image, original).unwrap();
+    let (server, addr) = start_with(&["--restore", path, "day", file, slots, hash]);
+    assert_eq!(send(addr, POST, JSON, FIRST).1["sequence"], 1);
+    assert_eq!(send(addr, POST, JSON, &second).1["sequence"], 2);
+    assert!(
+        submit_xml(addr, OP, &XML.replace("MSG-001", "MSG-002"))
+            .1
+            .as_str()
+            .unwrap()
+            .contains("AM05")
+    );
+    assert_eq!(send(addr, "GET /v1/balances", "", "").1["postings"], 2);
+    drop(server);
+    for (a, b) in before.iter().zip(sizes()) {
+        assert_eq!(b - a, 2 * 286);
+    }
+    let (server, addr) = start_with(&["--full-replay", path, "day"]);
+    assert_eq!(send(addr, POST, JSON, &second).1["sequence"], 2);
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
 }

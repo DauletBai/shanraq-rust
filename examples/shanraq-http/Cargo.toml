@@ -11,6 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+shanraq-core.workspace = true
+shanraq-engine = { path = "../../crates/shanraq-engine" }
+shanraq-recovery = { path = "../../crates/shanraq-recovery" }
 shanraq-security = { path = "../../crates/shanraq-security" }
 shanraq-iso20022 = { path = "../../crates/shanraq-iso20022" }
 shanraq-money.workspace = true
@@ -21,4 +24,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time", "sync"] }
+
+[features]
+cluster = ["shanraq-recovery/mtls"]

@@ -4,6 +4,48 @@ use shanraq_core::{Id, InvalidId, Money, MoneyError, Posting, PostingError};
 use std::collections::HashMap;
 use std::fmt;
 
+/// Opaque business-message identity and canonical envelope digest. The
+/// transfer itself still binds the transaction ID, accounts and amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reference {
+    pub message: [u8; 32],
+    pub envelope: [u8; 32],
+}
+
+/// Both directions are unique within a settlement book. Only record after
+/// admission. A transfer originally submitted without metadata can bind once.
+#[derive(Default)]
+pub struct References {
+    messages: HashMap<[u8; 32], String>,
+    payments: HashMap<String, Reference>,
+}
+impl References {
+    pub fn get(&self, id: &str) -> Option<Reference> {
+        self.payments.get(id).copied()
+    }
+
+    pub fn check(&self, id: &str, reference: Reference) -> Result<(), LedgerError> {
+        if self
+            .messages
+            .get(&reference.message)
+            .is_some_and(|owner| owner != id)
+            || self.get(id).is_some_and(|prior| prior != reference)
+        {
+            return Err(LedgerError::IdConflict);
+        }
+        Ok(())
+    }
+
+    pub fn bind(&mut self, id: &str, reference: Reference) -> Result<(), LedgerError> {
+        self.check(id, reference)?;
+        if !self.payments.contains_key(id) {
+            self.messages.insert(reference.message, id.into());
+            self.payments.insert(id.into(), reference);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
     pub id: String,

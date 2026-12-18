@@ -1,5 +1,7 @@
-//! Loopback-only sandbox. All state is synthetic and disappears on shutdown.
-mod api;
+//! Loopback-only synthetic settlement service with optional file-backed voters.
+#[cfg(feature = "cluster")]
+use shanraq_http::cluster;
+use shanraq_http::{CONNECTIONS, api, local};
 
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -7,11 +9,20 @@ use hyper_util::rt::TokioIo;
 use std::{io, net::Ipv4Addr, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
-const CONNECTIONS: usize = 16;
 const LIFETIME: Duration = Duration::from_secs(4);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    #[cfg(feature = "cluster")]
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--voter") {
+        return cluster::serve().map_err(io::Error::other);
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--snapshot")
+    {
+        return local::export();
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let app = api::Sandbox::new(address).map_err(io::Error::other)?;

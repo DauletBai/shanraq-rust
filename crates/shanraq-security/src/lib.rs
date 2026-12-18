@@ -1,10 +1,10 @@
-//! Access boundary for a private in-memory runtime. The transport supplies
+//! Access boundary for a private settlement backend. The transport supplies
 //! credentials only. The server owns principals, scope and the audit signer.
 pub mod audit;
 use audit::{Action, Decision, Report, Trail};
 use sha2::{Digest, Sha256};
 use shanraq_core::{Id, Money};
-use shanraq_ledger::LedgerError;
+use shanraq_ledger::{JournalEntry, LedgerError, Reference, References};
 use shanraq_runtime::{Error as RuntimeError, Receipt, Runtime, Snapshot};
 use std::fmt;
 use subtle::ConstantTimeEq;
@@ -67,6 +67,7 @@ impl Grant {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Instruction<'a> {
     pub id: &'a str,
     pub from: &'a str,
@@ -91,11 +92,64 @@ impl Instruction<'_> {
     }
 }
 
+/// One independent request with its own credential and audit record.
+#[derive(Clone, Copy)]
+pub struct Submission<'a> {
+    pub token: Option<&'a str>,
+    pub instruction: Option<Instruction<'a>>,
+    pub reference: Option<Reference>,
+}
+
+pub type PostingRequest<'a> = (Instruction<'a>, Option<Reference>);
+
+/// Trusted settlement backend owned by the authorization boundary.
+pub trait Settlement: Send {
+    fn post(
+        &mut self,
+        t: &Instruction<'_>,
+        reference: Option<Reference>,
+    ) -> Result<Receipt, RuntimeError>;
+    /// Return one result per instruction in order. Override only when durable
+    /// grouping can preserve the same semantics as individual posts.
+    fn post_group(&mut self, rows: &[PostingRequest<'_>]) -> Vec<Result<Receipt, RuntimeError>> {
+        rows.iter().map(|(t, r)| self.post(t, *r)).collect()
+    }
+    fn snapshot(&mut self, first: &str, second: &str) -> Result<Snapshot, RuntimeError>;
+    fn posting(&mut self, sequence: usize) -> Result<Option<JournalEntry>, RuntimeError>;
+}
+
+struct Memory {
+    runtime: Runtime,
+    references: References,
+}
+impl Settlement for Memory {
+    fn post(
+        &mut self,
+        t: &Instruction<'_>,
+        reference: Option<Reference>,
+    ) -> Result<Receipt, RuntimeError> {
+        if let Some(r) = reference {
+            self.references.check(t.id, r)?;
+        }
+        let result = self.runtime.transfer(t.id, t.from, t.to, t.amount)?;
+        if let Some(r) = reference {
+            self.references.bind(t.id, r)?;
+        }
+        Ok(result)
+    }
+    fn snapshot(&mut self, a: &str, b: &str) -> Result<Snapshot, RuntimeError> {
+        self.runtime.snapshot(a, b)
+    }
+    fn posting(&mut self, sequence: usize) -> Result<Option<JournalEntry>, RuntimeError> {
+        self.runtime.posting(sequence)
+    }
+}
+
 /// An exclusive borrow spans the access decision, operation and audit event.
 /// Never expose an alternate handle to the inner runtime.
 pub struct Service {
     grants: Vec<Grant>,
-    runtime: Runtime,
+    runtime: Box<dyn Settlement>,
     trail: Trail,
 }
 
@@ -105,6 +159,21 @@ impl Service {
         max_postings: usize,
         grants: Vec<Grant>,
         audit_limit: usize,
+    ) -> Result<Self, Error> {
+        Self::with_backend(opening, grants, audit_limit, || {
+            Ok(Memory {
+                runtime: Runtime::new(opening, max_postings).map_err(Error::Operation)?,
+                references: References::default(),
+            })
+        })
+    }
+
+    /// Validate grants and prepare the audit signer before opening storage.
+    pub fn with_backend<T: Settlement + 'static>(
+        opening: &[(&str, Money)],
+        grants: Vec<Grant>,
+        audit_limit: usize,
+        create: impl FnOnce() -> Result<T, Error>,
     ) -> Result<Self, Error> {
         if grants.is_empty() {
             return Err(Error::Configuration);
@@ -125,8 +194,8 @@ impl Service {
         }
         Ok(Self {
             grants,
-            runtime: Runtime::new(opening, max_postings).map_err(Error::Operation)?,
             trail: Trail::new(audit_limit)?,
+            runtime: Box::new(create()?),
         })
     }
 
@@ -134,7 +203,7 @@ impl Service {
         self.trail.public_key()
     }
 
-    fn authorize(&mut self, token: Option<&str>, action: Action) -> Result<usize, Error> {
+    fn authenticate(&self, token: Option<&str>) -> Option<usize> {
         let mut matched = None;
         if let Some(candidate) = token.and_then(digest) {
             for (i, grant) in self.grants.iter().enumerate() {
@@ -143,7 +212,11 @@ impl Service {
                 }
             }
         }
-        let Some(i) = matched else {
+        matched
+    }
+
+    fn authorize(&mut self, token: Option<&str>, action: Action) -> Result<usize, Error> {
+        let Some(i) = self.authenticate(token) else {
             self.trail
                 .record(None, action, Decision::Unauthenticated, None, None);
             return Err(Error::Unauthenticated);
@@ -151,7 +224,7 @@ impl Service {
         let grant = &self.grants[i];
         if !matches!(
             (&grant.role, action),
-            (Role::Reader, Action::Balances)
+            (Role::Reader, Action::Balances | Action::Receipt)
                 | (Role::Operator { .. }, Action::Transfer)
                 | (Role::Auditor, Action::Export)
         ) {
@@ -197,6 +270,25 @@ impl Service {
         instruction: Option<Instruction<'_>>,
         references_match: impl FnOnce() -> bool,
     ) -> Result<Receipt, Error> {
+        self.execute(token, instruction, None, references_match)
+    }
+
+    pub fn transfer_referenced(
+        &mut self,
+        token: Option<&str>,
+        instruction: Option<Instruction<'_>>,
+        reference: Reference,
+    ) -> Result<Receipt, Error> {
+        self.execute(token, instruction, Some(reference), || true)
+    }
+
+    fn execute(
+        &mut self,
+        token: Option<&str>,
+        instruction: Option<Instruction<'_>>,
+        reference: Option<Reference>,
+        references_match: impl FnOnce() -> bool,
+    ) -> Result<Receipt, Error> {
         let i = self.authorize(token, Action::Transfer)?;
         let grant = &self.grants[i];
         let actor = Some(grant.actor.as_str());
@@ -217,10 +309,53 @@ impl Service {
             return Err(Error::Forbidden);
         }
         let result = if references_match() {
-            self.runtime.transfer(t.id, t.from, t.to, t.amount)
+            self.runtime.post(&t, reference)
         } else {
             Err(RuntimeError::Ledger(LedgerError::IdConflict))
         };
+        self.finish(i, fingerprint, result)
+    }
+
+    /// Access checks run before the backend sees any instruction. If a row
+    /// cannot be authorized, use the individual path for the entire slice
+    /// so denied and accepted requests remain in original audit order.
+    pub fn transfer_group(&mut self, requests: &[Submission<'_>]) -> Vec<Result<Receipt, Error>> {
+        let mut actors = Vec::with_capacity(requests.len());
+        let mut rows = Vec::with_capacity(requests.len());
+        for request in requests {
+            let (Some(i), Some(t)) = (self.authenticate(request.token), request.instruction) else {
+                break;
+            };
+            if !matches!(&self.grants[i].role, Role::Operator {from,to} if from==t.from && to==t.to)
+            {
+                break;
+            }
+            actors.push(i);
+            rows.push((t, request.reference));
+        }
+        if rows.len() != requests.len() || rows.len() < 2 {
+            return requests
+                .iter()
+                .map(|r| self.execute(r.token, r.instruction, r.reference, || true))
+                .collect();
+        }
+        let results = self.runtime.post_group(&rows);
+        assert_eq!(rows.len(), results.len(), "backend result count");
+        actors
+            .into_iter()
+            .zip(rows)
+            .zip(results)
+            .map(|((i, (t, _)), result)| self.finish(i, t.fingerprint(), result))
+            .collect()
+    }
+
+    fn finish(
+        &mut self,
+        i: usize,
+        fingerprint: Option<[u8; 32]>,
+        result: Result<Receipt, RuntimeError>,
+    ) -> Result<Receipt, Error> {
+        let actor = Some(self.grants[i].actor.as_str());
         let (decision, posting) = match result {
             Ok(r) => (
                 if r.replayed {
@@ -234,6 +369,28 @@ impl Service {
         };
         self.trail
             .record(actor, Action::Transfer, decision, fingerprint, posting);
+        result.map_err(Error::Operation)
+    }
+
+    /// Read a historical posting by its one-based sequence under reader access.
+    pub fn posting(
+        &mut self,
+        token: Option<&str>,
+        sequence: usize,
+    ) -> Result<Option<JournalEntry>, Error> {
+        let i = self.authorize(token, Action::Receipt)?;
+        let result = self.runtime.posting(sequence);
+        let (decision, posting) = match &result {
+            Ok(entry) => (Decision::Read, entry.as_ref().map(|e| e.sequence)),
+            Err(e) => (failure(*e), None),
+        };
+        self.trail.record(
+            Some(&self.grants[i].actor),
+            Action::Receipt,
+            decision,
+            None,
+            posting,
+        );
         result.map_err(Error::Operation)
     }
 

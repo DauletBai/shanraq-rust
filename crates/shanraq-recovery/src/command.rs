@@ -1,11 +1,13 @@
 use super::*;
 use shanraq_core::{Currency, MAX_ID_BYTES};
+use shanraq_ledger::Reference;
 use shanraq_rtgs::Priority::{Normal, Urgent};
 
 // Version 1: opcode, three zero-padded IDs, ISO currency and BE minor units.
 // A bounded read never allocates a length taken from disk.
 const ID: usize = MAX_ID_BYTES;
 const _: () = assert!(ID == 64);
+const SHORT: usize = (3 * ID - 64) / 3;
 const CCY: usize = 1 + 3 * ID;
 pub(super) const SIZE: usize = CCY + 3 + 8;
 pub(super) type Record = [u8; SIZE];
@@ -15,6 +17,8 @@ pub(super) type Record = [u8; SIZE];
 pub enum Command<'a> {
     Submit(Transfer, Priority),
     Reserve(Transfer),
+    /// Normal priority, three IDs up to 42 bytes each plus two digests.
+    Referenced(Transfer, Reference),
     Confirm(&'a str),
     Cancel(&'a str),
     Close,
@@ -45,6 +49,18 @@ impl<'a> Command<'a> {
                 buf[CCY..CCY + 3].copy_from_slice(t.amount.currency().code().as_bytes());
                 buf[CCY + 3..].copy_from_slice(&t.amount.minor_units().to_be_bytes());
             }
+            Self::Referenced(t, r) => {
+                if [&t.id, &t.from, &t.to].iter().any(|s| s.len() > SHORT) {
+                    return Err(Error::InvalidId);
+                }
+                put(1, &t.id)?;
+                put(1 + SHORT, &t.from)?;
+                put(1 + 2 * SHORT, &t.to)?;
+                buf[CCY - 64..CCY - 32].copy_from_slice(&r.message);
+                buf[CCY - 32..CCY].copy_from_slice(&r.envelope);
+                buf[CCY..CCY + 3].copy_from_slice(t.amount.currency().code().as_bytes());
+                buf[CCY + 3..].copy_from_slice(&t.amount.minor_units().to_be_bytes());
+            }
             Self::Confirm(id) | Self::Cancel(id) => put(1, id)?,
             Self::Close => {}
         }
@@ -55,18 +71,20 @@ impl<'a> Command<'a> {
             Self::Confirm(_) => 4,
             Self::Cancel(_) => 5,
             Self::Close => 6,
+            Self::Referenced(..) => 7,
         };
         Ok(buf)
     }
 
     pub(super) fn decode(buf: &'a Record) -> Result<Self, Error> {
+        let width = if buf[0] == 7 { SHORT } else { ID };
         let field = |i: usize| {
-            std::str::from_utf8(&buf[1 + i * ID..1 + (i + 1) * ID])
+            std::str::from_utf8(&buf[1 + i * width..1 + (i + 1) * width])
                 .map(|s| s.trim_end_matches('\0'))
                 .map_err(|_| Error::InvalidData)
         };
         match buf[0] {
-            code @ 1..=3 => {
+            code @ (1..=3 | 7) => {
                 let currency = match &buf[CCY..CCY + 3] {
                     b"USD" => Currency::Usd,
                     b"KZT" => Currency::Kzt,
@@ -82,6 +100,13 @@ impl<'a> Command<'a> {
                 Ok(match code {
                     1 => Self::Submit(t, Urgent),
                     2 => Self::Submit(t, Normal),
+                    7 => Self::Referenced(
+                        t,
+                        Reference {
+                            message: buf[CCY - 64..CCY - 32].try_into().unwrap(),
+                            envelope: buf[CCY - 32..CCY].try_into().unwrap(),
+                        },
+                    ),
                     _ => Self::Reserve(t),
                 })
             }
@@ -94,7 +119,10 @@ impl<'a> Command<'a> {
 
     pub(super) fn apply(self, day: &mut Day) -> Result<(Outcome, Option<Record>), Error> {
         let record = self.encode()?;
+        let binds =
+            matches!(&self, Self::Referenced(t, _) if day.references().get(&t.id).is_none());
         let before = match &self {
+            Self::Referenced(t, _) => day.status(&t.id),
             Self::Submit(t, _) | Self::Reserve(t) => day.status(&t.id),
             Self::Confirm(id) | Self::Cancel(id) => day.status(id),
             Self::Close => {
@@ -103,6 +131,7 @@ impl<'a> Command<'a> {
             }
         };
         let status = match self {
+            Self::Referenced(t, r) => day.submit_referenced(t, r)?,
             Self::Submit(t, p) => day.submit(t, p)?,
             Self::Reserve(t) => day.reserve(t)?,
             Self::Confirm(id) => day.confirm(id)?,
@@ -111,7 +140,7 @@ impl<'a> Command<'a> {
         };
         Ok((
             Outcome::Payment(status),
-            (before != Some(status)).then_some(record),
+            (binds || before != Some(status)).then_some(record),
         ))
     }
 }

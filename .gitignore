@@ -4,3 +4,11 @@
 .env
 .env.*
 .DS_Store
+*.key
+*.pemkey
+*.der
+*.pem
+*.img
+__pycache__/
+
+/benchmarks/cross/target/

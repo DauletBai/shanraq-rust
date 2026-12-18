@@ -1,0 +1,32 @@
+# Cross-framework HTTP comparison
+
+Run from this directory on macOS or Linux with Python 3.11+, a C toolchain and Rust 1.99.0. This optional Cargo workspace has its own lockfile. Use a disposable machine or an idle development machine. No external services, bank credentials or live payments are involved.
+
+```sh
+rustup toolchain install 1.99.0 --profile minimal
+export RUSTUP_TOOLCHAIN=1.99.0
+cargo fetch --locked
+python3 run.py --smoke
+python3 run.py > first.json
+python3 run.py > repeat.json
+```
+
+On macOS pass `--require-ac` to each timed run. The harness checks for external power and Low Power Mode off at every group boundary. A smoke run checks the protocol with 16 requests and one round. Never include it in a ranking.
+
+## What changes between rows
+
+One release binary starts a fresh loopback process for each adapter and case. A separate Rust load client prepares the request bytes before timing. It uses 1 or 16 closed-loop threads. Each request opens a new HTTP/1.1 connection. No TLS, proxy, compression or access logging. One HTTP worker is active per adapter. Actix uses a native worker and acceptor. All payment cases also use a dedicated writer.
+
+- **Shanraq Rust** uses the HTTP example's route resolver on Hyper. The **Hyper** control matches the three test paths directly. Both use the same connection settings as the Axum-based routes.
+- **Axum** registers three routes. **Laravel Rust** boots its application with the same route handlers and serves its Axum router. The isolated fixture clears Laravel's global middleware group and skips optional UI features to avoid running extra application middleware on one entrant. Never copy this configuration into a deployed application.
+- **Actix Web** registers the same routes using its own HTTP server. The adapter translates between Actix and Hyper HTTP types for payments. This cost and the different server lifecycle are included. The public JSON fixture shares the response builder without converting payment requests.
+
+All adapters use the same application-level checks, response bytes and required headers for the measured requests. HTTP library defaults such as transport headers and parser timeouts can differ. No keep-alive, WAN or production-stack conclusions follow from this test. Do not use this harness as a public server.
+
+## What is counted
+
+- JSON times 512 requests to `GET /v1/receipts/{id}`. The numeric ID drives a synthetic JSON response. There is no ledger in this profile.
+- Payments time 128 unique `POST /v1/transfers` requests of one synthetic KZT minor unit each. The same Shanraq backend checks the host, bearer token, scope, content length, 1 KiB body limit, amount, balances and IDs. It records audit decisions and groups ready payments across three local voter journals on one filesystem. It does not test three independent hosts or compare different databases.
+- Before measurement, compare the same valid and invalid responses, including 401, 403, 400, 201, replay and 409. The load client verifies response status, required headers, exact JSON and sequence coverage after collecting timed samples. For each payment case the harness kills the writer, checks all three hash chains and ordered histories, then reopens the book, verifies all receipts, checks replay and conflict semantics and checks balances. A failed check stops the suite.
+- Each case rotates through all five positions over five rounds. Cold starts after address announcement without prior HTTP traffic. Warm uses 64 untimed requests. OS caches stay intact. Startup measures process launch to address announcement. First-request lazy work remains in cold timing. Latency spans connect through EOF. Throughput divides completed requests by elapsed client time. Peak RSS covers the whole server process through the timed run, including startup. The binaries share dependencies, so RSS does not estimate standalone binary size.
+- Combine all successful, matched series from the same source digest and machine. Show median rate, full range and median round p50/p95/p99 using nearest ranks, plus median startup and peak RSS. Report failed attempts separately. Small differences and overlapping ranges do not establish a winner. [Published report](https://shanraq.com/rust/benchmarks#cross).

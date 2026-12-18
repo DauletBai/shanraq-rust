@@ -23,7 +23,7 @@ The [input fixture](fixtures/transfer.xml) moves KZT 250.00 between two simulate
 
 ## Posting and status
 
-`Engine::submit` uses one service for authorization, posting and audit. XML `TxId` and JSON `id` share the same ledger key. The first accepted XML instruction binds the original `MsgId` and parsed fields to that key, even when it replays an existing JSON posting. A changed reference, timestamp, bank or amount cannot replace a successful XML payment. Rejected payments reserve no references. State lasts only for the process lifetime. The number of accepted bindings is bounded by the journal capacity.
+`Engine::submit` uses one service for authorization, posting and audit. XML `TxId` and JSON `id` share the same ledger key. The first accepted XML instruction binds the original `MsgId` and parsed fields to that key, even when it replays an existing JSON posting. A changed reference, timestamp, bank or amount cannot replace a successful XML payment. Rejected payments reserve no references. The default service keeps bindings in memory. The replicated backend records the message and envelope digests with the decision and restores them on restart. The number of accepted bindings is bounded by the journal capacity.
 
 Read `TxSts` in the **pacs.002.001.10** response. Each report carries its own identifier and the original message, end-to-end and transaction references.
 

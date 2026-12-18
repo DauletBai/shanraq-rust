@@ -904,3 +904,338 @@ fn grouped_repair_needs_original_majority_after_last_write() {
     assert_eq!(next.decided(), MAX_GROUP as u64 + 2);
     assert_eq!(next.day().journal().len(), 1);
 }
+
+#[test]
+fn snapshot_restores_order_indices_holds_and_expiry() {
+    let mut net = Cluster::new("snapshot-state");
+    let mut leader = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    let Command::Submit(hold, _) = pay("hold", 60) else {
+        unreachable!()
+    };
+    let Command::Submit(urgent, _) = pay("urgent", 30) else {
+        unreachable!()
+    };
+    let results = leader
+        .submit_batch(
+            &mut net,
+            &[
+                Command::Reserve(hold),
+                pay("waiting", 50),
+                Command::Submit(urgent, Priority::Urgent),
+                pay("later", 50),
+                pay("later", 50),
+                pay("later", 60),
+                Command::Cancel("unknown"),
+            ],
+        )
+        .unwrap();
+    assert!(results[5].is_err() && results[6].is_err());
+    let image = net.dir.join("open");
+    let anchor = leader.snapshot(&mut net, &image).unwrap();
+    assert_eq!(anchor.slots, 7);
+    assert!(leader.snapshot(&mut net, &image).is_err());
+    net.restart();
+    let before = net.nodes[0].file.metadata().unwrap().len();
+    let mut next = Coordinator::campaign_from_snapshot(BOOK, 2, &mut net, &image, anchor).unwrap();
+    assert_eq!(next.day().journal(), leader.day().journal());
+    assert_eq!(next.day().balance("A"), leader.day().balance("A"));
+    assert_eq!(
+        next.day()
+            .queue("A")
+            .unwrap()
+            .map(|(_, t)| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["waiting", "later"]
+    );
+    assert_eq!(
+        net.nodes[0].file.metadata().unwrap().len() - before,
+        (BODY + command::SIZE + 32) as u64
+    );
+    next.submit(&mut net, Command::Cancel("hold"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        next.day().status("waiting"),
+        Some(Status::Settled { sequence: 2 })
+    );
+    next.submit(&mut net, Command::Close).unwrap().unwrap();
+    let closed = net.dir.join("closed");
+    let after = next.snapshot(&mut net, &closed).unwrap();
+    for (ballot, path, anchor) in [(3, &image, anchor), (4, &closed, after)] {
+        let mut recovered =
+            Coordinator::campaign_from_snapshot(BOOK, ballot, &mut net, path, anchor).unwrap();
+        assert_eq!(recovered.decided(), 9 + ballot - 3);
+        assert!(recovered.day().is_closed());
+        assert_eq!(recovered.day().journal(), next.day().journal());
+        assert_eq!(recovered.day().status("hold"), Some(Status::Cancelled));
+        assert_eq!(recovered.day().status("later"), Some(Status::Expired));
+        recovered
+            .submit(&mut net, pay("waiting", 50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.day().journal().len(), 2);
+    }
+}
+
+#[test]
+fn snapshot_reproposes_only_uncertain_suffix_and_repairs_lagging_voter() {
+    let mut net = Cluster::new("snapshot-tail");
+    let mut old = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    net.online = 3;
+    old.submit(&mut net, pay("a", 20)).unwrap().unwrap();
+    let path = net.dir.join("anchor");
+    let anchor = old.snapshot(&mut net, &path).unwrap();
+    net.replies = 1;
+    assert!(matches!(
+        old.submit(&mut net, pay("b", 30)),
+        Err(Fault::UnknownOutcome)
+    ));
+    net.restart();
+    net.online = 7;
+    net.replies = 7;
+    let mut next = Coordinator::campaign_from_snapshot(BOOK, 2, &mut net, &path, anchor).unwrap();
+    assert_eq!(next.active, [true, true, false]);
+    assert_eq!(net.nodes[0].votes[0].0, 1);
+    assert_eq!(net.nodes[0].votes[1].0, 2);
+    assert_eq!(next.catch_up_batched(&mut net, 2).unwrap(), 2);
+    net.online = 6;
+    next.submit(&mut net, pay("b", 30)).unwrap().unwrap();
+    let restored = Coordinator::campaign_from_snapshot(BOOK, 3, &mut net, &path, anchor).unwrap();
+    assert_eq!(restored.decided(), 3);
+    assert_eq!(restored.day().journal().len(), 2);
+    assert_eq!(restored.day().balance("A").unwrap().booked, usd(50));
+    assert_eq!(
+        Coordinator::campaign(BOOK, 4, &mut net)
+            .unwrap()
+            .day()
+            .journal(),
+        restored.day().journal()
+    );
+}
+
+#[test]
+fn snapshot_rejects_bad_file_before_prepare_and_requires_matching_majority() {
+    let mut net = Cluster::new("snapshot-invalid");
+    let mut leader = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    leader.submit(&mut net, pay("a", 20)).unwrap().unwrap();
+    let path = net.dir.join("image");
+    let anchor = leader.snapshot(&mut net, &path).unwrap();
+    let file = fs::read(&path).unwrap();
+    let mut tampered = file.clone();
+    tampered[48] ^= 1;
+    for damaged in [
+        &file[..file.len() - 1],
+        &tampered,
+        &[file.clone(), vec![0]].concat(),
+    ] {
+        fs::write(&path, damaged).unwrap();
+        assert!(Coordinator::campaign_from_snapshot(BOOK, 2, &mut net, &path, anchor).is_err());
+    }
+    fs::write(&path, &file).unwrap();
+    let different = Book {
+        id: "other",
+        ..BOOK
+    };
+    assert!(Coordinator::campaign_from_snapshot(different, 2, &mut net, &path, anchor).is_err());
+    assert!(
+        Coordinator::campaign_from_snapshot(
+            BOOK,
+            2,
+            &mut net,
+            &path,
+            Snapshot { slots: 2, ..anchor }
+        )
+        .is_err()
+    );
+    assert!(net.nodes.iter().all(|v| v.ballot == 1));
+    let mut other = Cluster::new("snapshot-fork");
+    Coordinator::campaign(BOOK, 1, &mut other)
+        .unwrap()
+        .submit(&mut other, pay("x", 20))
+        .unwrap()
+        .unwrap();
+    assert!(Coordinator::campaign_from_snapshot(BOOK, 2, &mut other, &path, anchor).is_err());
+    assert!(other.nodes.iter().all(|v| v.votes[0].0 == 1));
+    net.online = 1;
+    assert!(matches!(
+        Coordinator::campaign_from_snapshot(BOOK, 2, &mut net, &path, anchor),
+        Err(Fault::NoQuorum)
+    ));
+}
+
+#[test]
+fn snapshot_automatic_election_and_stale_leader_fencing() {
+    let mut net = Cluster::new("snapshot-election");
+    let start = Instant::now();
+    let delay = Duration::from_millis(10);
+    let mut a = Election::new(BOOK, 0, delay, start).unwrap();
+    let mut b = Election::new(BOOK, 1, delay, start).unwrap();
+    assert!(a.tick(start + delay, &mut net).unwrap());
+    a.submit(&mut net, pay("one", 7)).unwrap().unwrap();
+    let path = net.dir.join("state");
+    let anchor = a.snapshot(&mut net, &path).unwrap();
+    b.set_snapshot(Some((&path, anchor)));
+    a.submit(&mut net, pay("two", 5)).unwrap().unwrap();
+    assert!(!b.tick(start + delay * 2, &mut net).unwrap());
+    assert!(b.tick(start + delay * 4, &mut net).unwrap());
+    assert_eq!(b.day().unwrap().journal().len(), 2);
+    assert!(a.snapshot(&mut net, &path).is_err());
+    assert!(a.ballot().is_none());
+    assert_eq!(net.nodes[0].votes[0].0, 4);
+    assert_eq!(net.nodes[0].votes[1].0, b.ballot().unwrap());
+}
+
+#[test]
+fn snapshot_prefix_cache_tracks_overwrite_and_shorter_probes() {
+    let mut net = Cluster::new("snapshot-overlap");
+    let mut writer = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    writer.submit(&mut net, pay("base", 1)).unwrap().unwrap();
+    let base = net.nodes[0].prefix(1);
+    net.online = 1;
+    assert!(matches!(
+        writer.submit(&mut net, pay("minority", 1)),
+        Err(Fault::UnknownOutcome)
+    ));
+    let fork = net.nodes[0].prefix(2);
+    assert_eq!(net.nodes[0].prefix(1).1, base.1);
+    net.online = 6;
+    let mut other = Coordinator::campaign(BOOK, 2, &mut net).unwrap();
+    other.submit(&mut net, pay("winner", 1)).unwrap().unwrap();
+    net.online = 7;
+    let mut final_writer = Coordinator::campaign(BOOK, 3, &mut net).unwrap();
+    assert_ne!(net.nodes[0].prefix(2), fork);
+    let path = net.dir.join("verified");
+    let anchor = final_writer.snapshot(&mut net, &path).unwrap();
+    let restored = Coordinator::campaign_from_snapshot(BOOK, 4, &mut net, &path, anchor).unwrap();
+    assert_eq!(restored.day().status("minority"), None);
+    assert_eq!(restored.day().journal(), other.day().journal());
+}
+
+#[test]
+fn snapshot_zero_boundary_and_rotation_with_short_voter() {
+    let mut net = Cluster::new("snapshot-short");
+    let mut leader = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    let empty_path = net.dir.join("zero");
+    let empty = leader.snapshot(&mut net, &empty_path).unwrap();
+    net.online = 3;
+    leader.submit(&mut net, pay("paid", 3)).unwrap().unwrap();
+    let path = net.dir.join("one");
+    let anchor = leader.snapshot(&mut net, &path).unwrap();
+    net.online = 6;
+    assert!(matches!(
+        Coordinator::campaign_from_snapshot(BOOK, 2, &mut net, &path, anchor),
+        Err(Fault::NoQuorum)
+    ));
+    let restored =
+        Coordinator::campaign_from_snapshot(BOOK, 3, &mut net, &empty_path, empty).unwrap();
+    assert_eq!(restored.day().journal(), leader.day().journal());
+}
+
+#[test]
+fn snapshot_vote_loss_in_tail_stops_campaign_and_retains_history() {
+    struct Cut(Cluster);
+    impl Transport for Cut {
+        fn exchange(&mut self, id: u8, req: &Request) -> Option<Reply> {
+            let result = self.0.exchange(id, req);
+            if req[0] == ACCEPT && id != 0 {
+                None
+            } else {
+                result
+            }
+        }
+    }
+    let mut net = Cluster::new("snapshot-cut");
+    let mut writer = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    let Command::Submit(hold, _) = pay("hold", 35) else {
+        unreachable!()
+    };
+    writer
+        .submit(&mut net, Command::Reserve(hold))
+        .unwrap()
+        .unwrap();
+    let path = net.dir.join("verified");
+    let anchor = writer.snapshot(&mut net, &path).unwrap();
+    writer
+        .submit(&mut net, Command::Confirm("hold"))
+        .unwrap()
+        .unwrap();
+    let mut cut = Cut(net);
+    assert!(matches!(
+        Coordinator::campaign_from_snapshot(BOOK, 2, &mut cut, &path, anchor),
+        Err(Fault::UnknownOutcome)
+    ));
+    cut.0.restart();
+    let mut restored =
+        Coordinator::campaign_from_snapshot(BOOK, 3, &mut cut.0, &path, anchor).unwrap();
+    restored
+        .submit(&mut cut.0, Command::Confirm("hold"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.day().journal(), writer.day().journal());
+}
+
+#[test]
+fn local_campaign_skips_common_votes_and_recovers_uncertain_suffix() {
+    let mut net = Cluster::new("local-prefix");
+    let mut old = Coordinator::campaign(BOOK, 1, &mut net).unwrap();
+    old.submit(&mut net, pay("a", 10)).unwrap().unwrap();
+    // Three identical decisions, including a duplicate and a rejected command.
+    old.submit(&mut net, pay("a", 10)).unwrap().unwrap();
+    assert!(old.submit(&mut net, pay("a", 1)).unwrap().is_err());
+    net.online = 1;
+    assert!(matches!(
+        old.submit(&mut net, pay("b", 15)),
+        Err(Fault::UnknownOutcome)
+    ));
+    net.restart();
+    let nodes: &mut [Voter; 3] = net.nodes.as_mut_slice().try_into().unwrap();
+    let leader = Coordinator::campaign_local(BOOK, 2, nodes).unwrap();
+    assert_eq!(leader.decided(), 4);
+    assert_eq!(leader.day().journal().len(), 2);
+    assert_eq!(leader.day().balance("A").unwrap().booked, usd(75));
+    for node in nodes.iter() {
+        assert_eq!(
+            node.votes.iter().map(|v| v.0).collect::<Vec<_>>(),
+            [1, 1, 1, 2]
+        );
+    }
+    assert!(old.check_quorum(nodes).is_err());
+    let next = Coordinator::campaign_local(BOOK, 3, nodes).unwrap();
+    assert_eq!(next.day().journal(), leader.day().journal());
+    let full = Coordinator::campaign(BOOK, 4, nodes).unwrap();
+    assert_eq!(full.decided(), next.decided());
+    assert_eq!(full.day().journal(), next.day().journal());
+}
+
+#[test]
+fn local_campaign_requires_matching_book_voters_and_fresh_ballot() {
+    let mut net = Cluster::new("local-checks");
+    let nodes: &mut [Voter; 3] = net.nodes.as_mut_slice().try_into().unwrap();
+    let mut leader = Coordinator::campaign_local(BOOK, 1, nodes).unwrap();
+    leader.submit(nodes, pay("a", 20)).unwrap().unwrap();
+    let other = Book {
+        id: "other",
+        ..BOOK
+    };
+    assert!(Coordinator::campaign_local(other, 2, nodes).is_err());
+    assert!(Coordinator::campaign_local(BOOK, 1, nodes).is_err());
+    nodes.swap(1, 2);
+    assert!(Coordinator::campaign_local(BOOK, 2, nodes).is_err());
+    nodes.swap(1, 2);
+    assert!(nodes.iter().all(|v| v.ballot == 1));
+    // A higher promised ballot with only one renewed vote is not a common prefix.
+    let mut newer = leader;
+    newer.ballot = 2;
+    nodes[0]
+        .handle(&newer.frame(PREPARE, 0, &EMPTY))
+        .unwrap()
+        .unwrap();
+    let value = nodes[0].votes[0].1;
+    nodes[0]
+        .handle(&newer.frame(ACCEPT, 0, &value))
+        .unwrap()
+        .unwrap();
+    let recovered = Coordinator::campaign_local(BOOK, 3, nodes).unwrap();
+    assert_eq!(recovered.day().journal().len(), 1);
+    assert!(nodes.iter().all(|v| v.votes[0].0 == 3));
+}

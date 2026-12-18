@@ -9,6 +9,7 @@ members = [
     "crates/shanraq-payments",
     "crates/shanraq-rtgs",
     "crates/shanraq-recovery",
+    "crates/shanraq-engine",
     "crates/shanraq-journal",
     "crates/shanraq-security",
     "crates/shanraq-iso20022",

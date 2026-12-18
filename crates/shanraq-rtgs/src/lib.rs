@@ -1,9 +1,10 @@
 //! One deterministic, single-writer business day for synthetic gross settlement.
 //! Each posted transfer has its own debit and credit. There is no netting.
 mod report;
+mod snapshot;
 pub use report::{Account, Report};
 use shanraq_core::{Id, Money};
-use shanraq_ledger::{JournalEntry, LedgerError, Transfer};
+use shanraq_ledger::{JournalEntry, LedgerError, Reference, References, Transfer};
 use shanraq_payments::{Balance, Engine, Error as PaymentError, Status as PaymentStatus};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -73,6 +74,7 @@ struct Order {
 
 pub struct Day {
     engine: Engine,
+    references: References,
     participants: HashMap<String, Participant>,
     orders: Vec<Order>,
     by_id: HashMap<String, usize>,
@@ -98,6 +100,7 @@ impl Day {
             .collect();
         Ok(Self {
             engine,
+            references: References::default(),
             participants,
             orders: Vec::new(),
             by_id: HashMap::new(),
@@ -106,6 +109,9 @@ impl Day {
         })
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
     pub fn balance(&self, account: &str) -> Option<Balance> {
         self.engine.balance(account)
     }
@@ -134,6 +140,23 @@ impl Day {
     /// Exact retries only read the current state, even after cutoff.
     pub fn submit(&mut self, transfer: Transfer, priority: Priority) -> Result<Status, Error> {
         self.admit(transfer, Some(priority))
+    }
+
+    pub fn references(&self) -> &References {
+        &self.references
+    }
+
+    /// One state transition binds protocol metadata to a normal instruction.
+    pub fn submit_referenced(
+        &mut self,
+        transfer: Transfer,
+        reference: Reference,
+    ) -> Result<Status, Error> {
+        self.references.check(&transfer.id, reference)?;
+        let id = transfer.id.clone();
+        let status = self.submit(transfer, Priority::Normal)?;
+        self.references.bind(&id, reference)?;
+        Ok(status)
     }
 
     /// Set funds aside for a later explicit confirmation without queueing.

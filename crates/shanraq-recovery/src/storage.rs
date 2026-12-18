@@ -53,7 +53,7 @@ pub(super) fn writer(path: &Path, create: bool) -> Result<LockedFile, Error> {
     Ok(file)
 }
 
-fn reader(path: &Path) -> Result<LockedFile, Error> {
+pub(super) fn reader(path: &Path) -> Result<LockedFile, Error> {
     let file = File::open(path)?;
     file.try_lock_shared().map_err(io::Error::from)?;
     let file = LockedFile(file);

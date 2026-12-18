@@ -227,3 +227,62 @@ fn independently_replay_signed_book_and_reject_another_valid_version() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn mixed_group_keeps_permissions_audit_order_and_individual_receipts() {
+    use shanraq_security::Submission;
+    let mut db = service(20);
+    let (op, read) = ("a".repeat(64), "b".repeat(64));
+    let row = Submission {
+        token: Some(&op),
+        instruction: Some(issue(10)),
+        reference: None,
+    };
+    let second = Submission {
+        instruction: Some(Instruction {
+            id: "q",
+            ..issue(10)
+        }),
+        ..row
+    };
+    let denied = Submission {
+        token: Some(&read),
+        ..second
+    };
+    let unknown = Submission {
+        token: None,
+        ..second
+    };
+    let invalid = Submission {
+        instruction: None,
+        ..second
+    };
+    let results = db.transfer_group(&[row, denied, unknown, invalid, second]);
+    assert_eq!(results[0].unwrap().sequence, 1);
+    assert_eq!(results[1], Err(Error::Forbidden));
+    assert_eq!(results[2], Err(Error::Unauthenticated));
+    assert_eq!(results[3], Err(Error::Invalid));
+    assert_eq!(results[4].unwrap().sequence, 2);
+    assert!(
+        db.transfer_group(&[second, row])
+            .iter()
+            .all(|r| r.unwrap().replayed)
+    );
+    let report = export(&mut db);
+    use Decision::*;
+    assert_eq!(
+        report.events.iter().map(|e| e.decision).collect::<Vec<_>>(),
+        [
+            Settled,
+            Forbidden,
+            Unauthenticated,
+            Invalid,
+            Settled,
+            Replayed,
+            Replayed,
+            Exported
+        ]
+    );
+    assert_eq!(report.events[5].posting, Some(2));
+    assert_eq!(report.events[6].posting, Some(1));
+}

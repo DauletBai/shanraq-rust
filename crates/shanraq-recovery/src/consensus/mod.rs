@@ -1,6 +1,6 @@
 //! Fixed-membership, crash-fault consensus for a synthetic settlement day.
 //! A successful campaign fences older writers and re-proposes the highest
-//! accepted value for each slot before taking new commands. See README for
+//! accepted value for each uncovered slot. See CONSENSUS.md for
 //! the trusted transport, durable storage and single-book assumptions.
 use super::*;
 use std::io::{Read, Seek, Write};
@@ -11,8 +11,10 @@ pub use batch::{BatchTransport, payload_len};
 mod election;
 mod pipeline;
 mod replication;
+mod snapshot;
 pub use election::Election;
 pub use pipeline::{PIPELINE_DEPTH, Pipeline, PipelineTransport};
+pub use snapshot::Snapshot;
 #[cfg(feature = "mtls")]
 pub mod mtls;
 
@@ -37,6 +39,12 @@ type Digest32 = [u8; 32];
 /// route to independently provisioned voters 0, 1 and 2 on a trusted link.
 pub trait Transport {
     fn exchange(&mut self, voter: u8, request: &Request) -> Option<Reply>;
+
+    /// A write still in the ordered transport queue. This never counts as
+    /// a vote. Keep the same transport for the whole ballot when deferring.
+    fn pending_write(&self) -> Option<usize> {
+        None
+    }
 
     /// Replies must stay indexed by voter, regardless of completion order.
     fn broadcast(&mut self, frames: Frames) -> Replies {
@@ -98,12 +106,18 @@ pub struct Voter {
     ballot: u64,
     activity: u64,
     votes: Vec<Vote>,
+    prefix_cache: Option<(usize, Sha256)>,
     batch_bytes: Vec<u8>,
     head: Digest32,
     disabled: bool,
 }
 
 impl Voter {
+    /// Read under the journal lock for a local single-writer restart.
+    pub fn promised_ballot(&self) -> u64 {
+        self.ballot
+    }
+
     pub fn create(book: Book<'_>, id: u8, path: &Path) -> Result<Self, Error> {
         Self::load(book, id, path, true)
     }
@@ -134,6 +148,7 @@ impl Voter {
             ballot: 0,
             activity: 0,
             votes: Vec::new(),
+            prefix_cache: None,
             batch_bytes: Vec::new(),
             head,
             disabled: false,
@@ -207,6 +222,13 @@ impl Voter {
             } else if slot == self.votes.len() {
                 self.votes.push((ballot, value))
             } else {
+                if self
+                    .prefix_cache
+                    .as_ref()
+                    .is_some_and(|(end, _)| slot < *end)
+                {
+                    self.prefix_cache = None;
+                }
                 self.votes[slot] = (ballot, value)
             }
             self.disabled = false;
@@ -247,24 +269,37 @@ impl Coordinator {
     /// Even a partially accepted tail may be chosen during recovery.
     pub fn campaign(book: Book<'_>, ballot: u64, net: &mut impl Transport) -> Result<Self, Fault> {
         let (day, checkpoint) = book.initial()?;
-        let mut leader = Self {
+        let leader = Self {
             day,
             seed: checkpoint.digest,
             ballot,
             active: [true; 3],
             next: 0,
         };
-        let promises = leader.round(net, PREPARE, &EMPTY)?;
-        let end = promises.iter().map(|v| v.0).max().unwrap();
-        while leader.next < end {
-            let votes = leader.round(net, READ, &EMPTY)?;
+        leader.recover(net, None)
+    }
+
+    fn recover(
+        mut self,
+        net: &mut impl Transport,
+        snapshot: Option<(u64, Digest32)>,
+    ) -> Result<Self, Fault> {
+        let ballot = self.ballot;
+        let promises = self.round(net, PREPARE, &EMPTY)?;
+        let end = if let Some((slots, digest)) = snapshot {
+            self.verify_snapshot(net, slots, digest)?
+        } else {
+            promises.iter().map(|v| v.0).max().unwrap()
+        };
+        while self.next < end {
+            let votes = self.round(net, READ, &EMPTY)?;
             let &(term, value) = votes.iter().max_by_key(|v| v.0).unwrap();
             if term == 0 || term >= ballot || votes.iter().any(|&(t, v)| t == term && v != value) {
                 return Err(Fault::Inconsistent);
             }
-            let _decision = leader.choose(net, &value)?;
+            let _decision = self.choose(net, &value)?;
         }
-        Ok(leader)
+        Ok(self)
     }
 
     /// Outer errors are protocol failures. Inner errors are ordered business
@@ -279,6 +314,10 @@ impl Coordinator {
             Err(e) => return Ok(Err(e)),
         };
         self.choose(net, &value)
+    }
+    /// Check this ballot before serving local cached results. This is not a lease.
+    pub fn check_quorum(&mut self, net: &mut impl Transport) -> Result<(), Fault> {
+        self.round(net, HEARTBEAT, &EMPTY).map(|_| ())
     }
     pub fn day(&self) -> &Day {
         &self.day
@@ -328,7 +367,27 @@ impl Coordinator {
     ) -> Result<Vec<Vote>, Fault> {
         let frames = self.frames(kind, value);
         let replies = net.broadcast(frames);
-        self.collect(&frames, replies, kind)
+        self.collect_live(net, &frames, replies, kind)
+    }
+
+    fn collect_live(
+        &mut self,
+        net: &impl Transport,
+        frames: &Frames,
+        replies: Replies,
+        kind: u8,
+    ) -> Result<Vec<Vote>, Fault> {
+        // Only a verified majority can leave another lane in flight. Keep
+        // sending to it, without treating a missing reply as evidence.
+        let votes = self.collect(frames, replies, kind)?;
+        if matches!(kind, ACCEPT | BATCH)
+            && let Some(id @ 0..3) = net.pending_write()
+            && frames[id].is_some()
+            && replies[id].is_none()
+        {
+            self.active[id] = true;
+        }
+        Ok(votes)
     }
 
     fn frames(&self, kind: u8, value: &Record) -> Frames {

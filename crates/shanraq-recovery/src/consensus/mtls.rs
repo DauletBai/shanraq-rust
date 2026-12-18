@@ -1,7 +1,7 @@
 //! TLS 1.3 with a private CA, fixed peer certificates and bounded optional connection reuse.
 use super::*;
 mod parallel;
-pub use parallel::Parallel;
+pub use parallel::{Parallel, Quorum};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, Stream,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
@@ -157,8 +157,10 @@ impl Network {
         let end = deadline(self.timeout)?;
         // Take before I/O. A broken stream or an ambiguous write is never retried.
         let mut channel = match self.channels[id].take() {
-            Some(existing) => existing,
-            None => self.connect(id, end)?,
+            // Discard an idle session before sending a new request. Never
+            // resend after I/O, even when a reply was lost.
+            Some(existing) if existing.socket.1 > Instant::now() => existing,
+            _ => self.connect(id, end)?,
         };
         channel.socket.1 = end;
         let mut stream = Stream::new(&mut channel.tls, &mut channel.socket);

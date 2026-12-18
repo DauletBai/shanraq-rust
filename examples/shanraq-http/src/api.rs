@@ -1,29 +1,29 @@
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Method, Request, Response, StatusCode,
+    Request, Response, StatusCode,
     body::{Body, Bytes, Incoming},
     header::{self, HeaderValue},
 };
 use serde::Deserialize;
 use serde_json::json;
-use shanraq_iso20022::{Engine, MAX_XML};
+use shanraq_iso20022::{Answer, Engine, Input, MAX_XML};
 use shanraq_ledger::LedgerError;
 use shanraq_money::{Currency, Money};
 use shanraq_runtime::Error as RuntimeError;
-use shanraq_security::{Error, Grant, Instruction, Role, Service};
-use std::sync::{Arc, Mutex};
+use shanraq_security::{Error, Grant, Instruction, Role};
 use std::{convert::Infallible, net::SocketAddr};
+use tokio::sync::{mpsc, oneshot};
 
 const MAX_BODY: usize = 1024;
-const MAX_POSTINGS: usize = 1024;
+pub(crate) const MAX_POSTINGS: usize = 1024;
 const A: &str = "BANK-A";
 const B: &str = "BANK-B";
-type Reply = Response<Full<Bytes>>;
+pub type Reply = Response<Full<Bytes>>;
 
 #[derive(Clone)]
 pub struct Sandbox {
     host: HeaderValue,
-    service: Arc<Mutex<Engine>>,
+    writer: mpsc::Sender<Job>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +34,10 @@ struct Payment<'a> {
     to: &'a str,
     currency: &'a str,
     amount_minor: u64,
+}
+
+pub(crate) fn opening() -> [(&'static str, Money); 2] {
+    [(A, kzt(100_000)), (B, kzt(50_000))]
 }
 
 fn kzt(n: u64) -> Money {
@@ -89,6 +93,30 @@ fn bearer(headers: &hyper::HeaderMap) -> Option<&str> {
     (values.next().is_none() && scheme.eq_ignore_ascii_case("Bearer")).then_some(token)
 }
 
+#[derive(Clone, Copy)]
+pub enum Route {
+    Health,
+    Balances,
+    Receipt,
+    Audit,
+    Xml,
+    Transfer,
+    Unknown,
+}
+impl Route {
+    pub fn resolve(path: &str) -> Self {
+        match path {
+            "/healthz" => Self::Health,
+            "/v1/balances" => Self::Balances,
+            path if path.starts_with("/v1/receipts/") => Self::Receipt,
+            "/v1/audit" => Self::Audit,
+            "/v1/iso20022" => Self::Xml,
+            "/v1/transfers" => Self::Transfer,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 impl Sandbox {
     pub fn new(address: SocketAddr) -> Result<Self, Error> {
         let grant = |name, role, var| {
@@ -107,29 +135,42 @@ impl Sandbox {
             grant("observer", Role::Reader, "SHANRAQ_READER_TOKEN")?,
             grant("audit", Role::Auditor, "SHANRAQ_AUDITOR_TOKEN")?,
         ];
-        let service = Service::new(
-            &[(A, kzt(100_000)), (B, kzt(50_000))],
-            MAX_POSTINGS,
-            grants,
-            1024,
-        )?;
+        let service = crate::local::service(&opening(), MAX_POSTINGS, grants)?;
         let service = Engine::new(service, &[("SNAAKZK0", A), ("SNBBKZK0", B)])?;
         eprintln!(
             "Audit public key: {}",
             serde_json::to_string(&service.public_key()).expect("key bytes")
         );
+        let (writer, queue) = mpsc::channel(crate::CONNECTIONS);
+        tokio::task::spawn_blocking(move || run_writer(service, queue));
         Ok(Self {
             host: HeaderValue::from_str(&address.to_string()).expect("numeric socket address"),
-            service: Arc::new(Mutex::new(service)),
+            writer,
         })
     }
 
-    fn access<T>(&self, f: impl FnOnce(&mut Engine) -> Result<T, Error>) -> Result<T, Error> {
-        let mut service = self.service.lock().map_err(|_| Error::Unavailable)?;
-        f(&mut service)
+    async fn access(&self, token: Option<String>, action: Action) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        if self.writer.send(Job { token, action, tx }).await.is_err() {
+            return rejected(Error::Unavailable);
+        }
+        rx.await.unwrap_or_else(|_| rejected(Error::Unavailable))
     }
 
     pub async fn handle(&self, req: Request<Incoming>) -> Result<Reply, Infallible> {
+        let route = Route::resolve(req.uri().path());
+        self.dispatch(route, req).await
+    }
+
+    /// Accept a route selected by a transport. Authorization, content limits
+    /// and the writer are shared across all adapters.
+    pub async fn dispatch<
+        B: Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>,
+    >(
+        &self,
+        route: Route,
+        req: Request<B>,
+    ) -> Result<Reply, Infallible> {
         let headers = req.headers();
         if headers.get_all(header::HOST).iter().ne([&self.host])
             || headers.contains_key(header::ORIGIN)
@@ -140,111 +181,212 @@ impl Sandbox {
         if req.uri().query().is_some() {
             return Ok(failure(StatusCode::BAD_REQUEST, "unexpected query string"));
         }
-        let response = match req.uri().path() {
-            "/healthz" if req.method() == Method::GET => {
-                reply(StatusCode::OK, json!({"status":"ok","synthetic":true}))
-            }
-            "/v1/balances" if req.method() == Method::GET => {
-                match self.access(|s| s.balances(bearer(headers), A, B)) {
-                    Ok(snapshot) => reply(
-                        StatusCode::OK,
-                        json!({
-                            "currency":"KZT","balances_minor":{(A):snapshot.first.minor_units(), (B):snapshot.second.minor_units()},
-                            "postings":snapshot.postings,"limit":MAX_POSTINGS
-                        }),
-                    ),
-                    Err(error) => rejected(error),
-                }
-            }
-            "/v1/audit" if req.method() == Method::GET => {
-                match self.access(|s| s.export(bearer(headers))) {
-                    Ok(report) => reply(StatusCode::OK, report),
-                    Err(error) => rejected(error),
-                }
-            }
-            "/v1/iso20022" if req.method() == Method::POST => {
-                let (parts, body) = req.into_parts();
-                let token = bearer(&parts.headers);
-                let parsed = read_body(&parts.headers, body, "application/xml", MAX_XML).await;
-                // Malformed transport bodies still pass through access control and audit.
-                let bytes = parsed.as_deref().unwrap_or_default();
-                match self.access(|s| s.submit(token, bytes)) {
-                    Ok(report) => response(StatusCode::OK, "application/xml", report.xml),
-                    Err(Error::Invalid) => parsed
-                        .err()
-                        .map(|(code, message)| failure(code, &message))
-                        .unwrap_or_else(|| {
-                            failure(
-                                StatusCode::BAD_REQUEST,
-                                "invalid pacs.009 profile or unknown institution",
-                            )
-                        }),
-                    Err(e) => rejected(e),
-                }
-            }
-            "/v1/transfers" if req.method() == Method::POST => {
-                let (parts, body) = req.into_parts();
-                let token = bearer(&parts.headers);
-                let parsed = read_body(&parts.headers, body, "application/json", MAX_BODY).await;
-                let payment = parsed
-                    .as_ref()
+        let token = bearer(headers).map(str::to_owned);
+        let allowed = match route {
+            Route::Unknown => return Ok(failure(StatusCode::NOT_FOUND, "unknown route")),
+            Route::Xml | Route::Transfer => "POST",
+            _ => "GET",
+        };
+        if req.method().as_str() != allowed {
+            let mut response = failure(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static(allowed));
+            return Ok(response);
+        }
+        let response = match route {
+            Route::Health => reply(StatusCode::OK, json!({"status":"ok","synthetic":true})),
+            Route::Balances => self.access(token, Action::Balances).await,
+            Route::Receipt => {
+                let segment = req
+                    .uri()
+                    .path()
+                    .strip_prefix("/v1/receipts/")
+                    .unwrap_or_default();
+                let sequence = segment
+                    .parse::<usize>()
                     .ok()
-                    .and_then(|data| serde_json::from_slice::<Payment>(data).ok());
-                let instruction =
-                    payment
-                        .as_ref()
-                        .filter(|p| p.currency == "KZT")
-                        .map(|p| Instruction {
-                            id: p.id,
-                            from: p.from,
-                            to: p.to,
-                            amount: kzt(p.amount_minor),
-                        });
-                match self.access(|s| s.transfer(token, instruction)) {
-                    Ok(receipt) => reply(
-                        if receipt.replayed {
-                            StatusCode::OK
-                        } else {
-                            StatusCode::CREATED
-                        },
-                        json!({
-                            "id":payment.expect("validated instruction").id,"sequence":receipt.sequence,"replayed":receipt.replayed,
-                            "currency":"KZT","from_after_minor":receipt.from_after.minor_units(),
-                            "to_after_minor":receipt.to_after.minor_units()
-                        }),
-                    ),
-                    Err(Error::Invalid) => match parsed {
-                        Err((code, message)) => failure(code, &message),
-                        Ok(_) if payment.is_some() => {
-                            failure(StatusCode::UNPROCESSABLE_ENTITY, "expected KZT")
-                        }
-                        Ok(_) => failure(StatusCode::BAD_REQUEST, "invalid transfer"),
-                    },
-                    Err(error) => rejected(error),
-                }
+                    .filter(|n| *n > 0 && n.to_string() == segment)
+                    .unwrap_or(0);
+                self.access(token, Action::Lookup(sequence)).await
             }
-            path @ ("/v1/iso20022" | "/v1/transfers" | "/v1/balances" | "/v1/audit"
-            | "/healthz") => {
-                let mut response = failure(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-                let allowed = if matches!(path, "/v1/transfers" | "/v1/iso20022") {
-                    "POST"
+            Route::Audit => self.access(token, Action::Export).await,
+            Route::Xml | Route::Transfer => {
+                let xml = matches!(route, Route::Xml);
+                let (parts, body) = req.into_parts();
+                let (media, limit) = if xml {
+                    ("application/xml", MAX_XML)
                 } else {
-                    "GET"
+                    ("application/json", MAX_BODY)
                 };
-                response
-                    .headers_mut()
-                    .insert(header::ALLOW, HeaderValue::from_static(allowed));
-                response
+                let parsed = read_body(&parts.headers, body, media, limit).await;
+                self.access(token, Action::Post { xml, body: parsed }).await
             }
-            _ => failure(StatusCode::NOT_FOUND, "unknown route"),
+            Route::Unknown => unreachable!(),
         };
         Ok(response)
     }
 }
 
+fn balances(s: &mut Engine, token: Option<&str>) -> Reply {
+    match s.balances(token, A, B) {
+        Ok(snapshot) => reply(
+            StatusCode::OK,
+            json!({
+                "currency":"KZT","balances_minor":{(A):snapshot.first.minor_units(), (B):snapshot.second.minor_units()},
+                "postings":snapshot.postings,"limit":MAX_POSTINGS
+            }),
+        ),
+        Err(error) => rejected(error),
+    }
+}
+
+fn lookup(s: &mut Engine, token: Option<&str>, sequence: usize) -> Reply {
+    match s.posting(token, sequence) {
+        Ok(Some(e)) => reply(
+            StatusCode::OK,
+            json!({
+                "sequence":e.sequence, "id":e.transfer.id,"from":e.transfer.from,"to":e.transfer.to,
+                "currency":e.transfer.amount.currency().code(),"amount_minor":e.transfer.amount.minor_units(),
+                "from_after_minor":e.from_after.minor_units(),"to_after_minor":e.to_after.minor_units()
+            }),
+        ),
+        Ok(None) => failure(StatusCode::NOT_FOUND, "receipt not found"),
+        Err(error) => rejected(error),
+    }
+}
+
+type BodyResult = Result<Bytes, (StatusCode, String)>;
+enum Action {
+    Balances,
+    Lookup(usize),
+    Export,
+    Post { xml: bool, body: BodyResult },
+}
+struct Job {
+    token: Option<String>,
+    action: Action,
+    tx: oneshot::Sender<Reply>,
+}
+
+fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>) {
+    let mut pending = Vec::with_capacity(crate::CONNECTIONS);
+    while let Some(first) = queue.blocking_recv() {
+        // Drain only ready work. Reads fence adjacent groups. A cancelled
+        // waiter can be skipped until admission, never after submission.
+        let mut next = Some(first);
+        for _ in 0..crate::CONNECTIONS {
+            let Some(job) = next.take().or_else(|| queue.try_recv().ok()) else {
+                break;
+            };
+            if job.tx.is_closed() {
+                continue;
+            }
+            if matches!(job.action, Action::Post { .. }) {
+                pending.push(job);
+                continue;
+            }
+            flush(&mut engine, &mut pending);
+            if job.tx.is_closed() {
+                continue;
+            }
+            let token = job.token.as_deref();
+            let r = match job.action {
+                Action::Balances => balances(&mut engine, token),
+                Action::Lookup(n) => lookup(&mut engine, token, n),
+                Action::Export => match engine.export(token) {
+                    Ok(report) => reply(StatusCode::OK, report),
+                    Err(e) => rejected(e),
+                },
+                _ => unreachable!(),
+            };
+            let _ = job.tx.send(r);
+        }
+        flush(&mut engine, &mut pending);
+    }
+}
+
+fn flush(engine: &mut Engine, pending: &mut Vec<Job>) {
+    if pending.is_empty() {
+        return;
+    }
+    // Invalid transport bodies still pass through the role and audit checks.
+    let mut payments = Vec::with_capacity(pending.len());
+    let inputs: Vec<_> = pending
+        .iter()
+        .map(|job| {
+            let Action::Post { xml, body } = &job.action else {
+                unreachable!()
+            };
+            let bytes = body.as_deref().unwrap_or_default();
+            let payment = if *xml {
+                None
+            } else {
+                serde_json::from_slice::<Payment>(bytes).ok()
+            };
+            let input =
+                if *xml {
+                    Input::Xml(bytes)
+                } else {
+                    Input::Json(payment.as_ref().filter(|p| p.currency == "KZT").map(|p| {
+                        Instruction {
+                            id: p.id,
+                            from: p.from,
+                            to: p.to,
+                            amount: kzt(p.amount_minor),
+                        }
+                    }))
+                };
+            payments.push(payment);
+            (job.token.as_deref(), input)
+        })
+        .collect();
+    let answers = engine.submit_group(&inputs);
+    let replies: Vec<_> = pending
+        .iter()
+        .zip(payments)
+        .zip(answers)
+        .map(|((job, payment), answer)| post_reply(job, payment, answer))
+        .collect();
+    for (job, reply) in pending.drain(..).zip(replies) {
+        let _ = job.tx.send(reply);
+    }
+}
+
+fn post_reply(job: &Job, payment: Option<Payment<'_>>, answer: Result<Answer, Error>) -> Reply {
+    let Action::Post { xml, body } = &job.action else {
+        unreachable!()
+    };
+    match answer {
+        Ok(Answer::Xml(report)) => response(StatusCode::OK, "application/xml", report.xml),
+        Ok(Answer::Json(receipt)) => reply(
+            if receipt.replayed {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            json!({
+                "id":payment.expect("validated instruction").id,"sequence":receipt.sequence,"replayed":receipt.replayed,
+                "currency":"KZT","from_after_minor":receipt.from_after.minor_units(),
+                "to_after_minor":receipt.to_after.minor_units()
+            }),
+        ),
+        Err(Error::Invalid) => match body {
+            Err((code, message)) => failure(*code, message),
+            Ok(_) if *xml => failure(
+                StatusCode::BAD_REQUEST,
+                "invalid pacs.009 profile or unknown institution",
+            ),
+            Ok(_) if payment.is_some() => failure(StatusCode::UNPROCESSABLE_ENTITY, "expected KZT"),
+            Ok(_) => failure(StatusCode::BAD_REQUEST, "invalid transfer"),
+        },
+        Err(e) => rejected(e),
+    }
+}
+
 async fn read_body(
     headers: &hyper::HeaderMap,
-    body: Incoming,
+    body: impl Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>,
     media: &'static str,
     limit: usize,
 ) -> Result<Bytes, (StatusCode, String)> {

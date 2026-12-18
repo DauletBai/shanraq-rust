@@ -395,6 +395,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shanraq-engine"
+version = "0.1.0"
+dependencies = [
+ "shanraq-core",
+ "shanraq-ledger",
+ "shanraq-recovery",
+ "shanraq-rtgs",
+ "shanraq-runtime",
+ "shanraq-security",
+]
+
+[[package]]
 name = "shanraq-http"
 version = "0.1.0"
 dependencies = [
@@ -403,9 +415,12 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "shanraq-core",
+ "shanraq-engine",
  "shanraq-iso20022",
  "shanraq-ledger",
  "shanraq-money",
+ "shanraq-recovery",
  "shanraq-runtime",
  "shanraq-security",
  "tokio",
@@ -416,6 +431,7 @@ name = "shanraq-iso20022"
 version = "0.1.0"
 dependencies = [
  "roxmltree",
+ "sha2",
  "shanraq-core",
  "shanraq-ledger",
  "shanraq-payments",
