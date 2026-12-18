@@ -48,7 +48,7 @@ def credentials(folder):
 
 
 def check_access(folder, address, session=False):
-    seed = hashlib.sha256(b"shanraq-rtgs-v1\0" + (b"cluster-benchmark\0" if session else b"private-drill\0") + (2048 if session else 16).to_bytes(8, "big")
+    seed = hashlib.sha256(b"shanraq-rtgs-v1\0" + (b"cluster-benchmark\0" if session else b"private-drill\0") + (8192 if session else 16).to_bytes(8, "big")
                           + b"A\0USD" + (10000).to_bytes(8, "big")
                           + b"B\0USD" + (5000).to_bytes(8, "big")).digest()
     probe = bytes([4, 0]) + seed + bytes(220)
