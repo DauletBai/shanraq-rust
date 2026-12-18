@@ -63,3 +63,19 @@ After timing, isolate voter 2 at the transport boundary for 16 new payments. Tim
 The output is a single-element JSON array. Combine both arrays and group by transport and mode. Use the median and full range of round rates. Compute nearest-rank p95 and p99 within each round, then take each column's median across rounds. Each p99 is the third slowest of 256 samples. The repair column is the median duration for the entire gap. Preserve raw samples and power readings. The smoke run checks correctness only.
 
 These results describe serial loopback traffic with synthetic data. They do not measure independent disks, cross-host latency, saturation, failover time or production capacity. See the [protocol and assumptions](../crates/shanraq-recovery/CONSENSUS.md#returning-voters).
+
+## Parallel replication
+
+Use the same setup as [three-voter replication](#three-voter-replication). Enable the parallel suite with the following commands.
+
+```sh
+python3 benchmarks/cluster.py --parallel --smoke
+python3 benchmarks/cluster.py --parallel --rounds 5 > parallel-1.json
+python3 benchmarks/cluster.py --parallel --rounds 5 > parallel-2.json
+```
+
+The five cases are sequential and parallel delivery of a single payment, parallel delivery of eight ready payments and sequential and parallel delivery of 32 ready payments. All cases reuse mTLS connections for up to 256 exchanges per voter. Compare equal widths to isolate the effect of sending to three voters concurrently. The sequential single-payment control is measured again in this suite. The original suite uses a shorter window.
+
+Each new process group runs 1,024 measured payments, after either zero or 32 untimed payments. Every measured group requires replies from all three voters. Count one sync per group per voter. Each payment retains its own journal position, sequence check and receipt. The same 16-command repair and rotating-majority drill runs outside the timed window. A single coordinator issues one group at a time. Its three network workers can overlap I/O to separate voters. All processes share one host and filesystem.
+
+Throughput counts payments per second. Each latency sample covers a whole ready group, including creation of commands and verification of all receipts. The driver does not measure time waiting for a group to fill. At width 32 there are only 32 timing samples per round, so nearest-rank p99 equals the slowest group of the round. Pool all ten round rates per case and report the median and full range. Take the median of round percentiles, retaining raw samples. Use the smoke run only for correctness checks.

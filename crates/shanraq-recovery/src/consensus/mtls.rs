@@ -1,5 +1,7 @@
 //! TLS 1.3 with a private CA, fixed peer certificates and bounded optional connection reuse.
 use super::*;
+mod parallel;
+pub use parallel::Parallel;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, Stream,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
@@ -139,7 +141,17 @@ impl Network {
         })
     }
 
-    fn call(&mut self, id: usize, request: &Request) -> Setup<Reply> {
+    fn call(&mut self, id: usize, request: &Request, payload: &[u8]) -> Setup<Reply> {
+        if id >= 3
+            || request[1] as usize != id
+            || (if request[0] == BATCH {
+                payload_len(request) != Some(payload.len())
+            } else {
+                !payload.is_empty()
+            })
+        {
+            return Err("invalid request envelope".into());
+        }
         let end = deadline(self.timeout)?;
         // Take before I/O. A broken stream or an ambiguous write is never retried.
         let mut channel = match self.channels[id].take() {
@@ -148,7 +160,15 @@ impl Network {
         };
         channel.socket.1 = end;
         let mut stream = Stream::new(&mut channel.tls, &mut channel.socket);
-        stream.write_all(request)?;
+        if payload.is_empty() {
+            stream.write_all(request)?;
+        } else {
+            // Write a contiguous TLS message so the header cannot stall the body.
+            let mut message = Vec::with_capacity(request.len() + payload.len());
+            message.extend_from_slice(request);
+            message.extend_from_slice(payload);
+            stream.write_all(&message)?;
+        }
         stream.flush()?;
         let mut reply: Reply = [0; 40 + command::SIZE];
         stream.read_exact(&mut reply)?;
@@ -164,7 +184,13 @@ impl Transport for Network {
         if id >= 3 || request[1] != id {
             return None;
         }
-        self.call(id as usize, request).ok()
+        self.call(id as usize, request, &[]).ok()
+    }
+}
+
+impl BatchTransport for Network {
+    fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
+        std::array::from_fn(|id| self.call(id, frames[id].as_ref()?, payload).ok())
     }
 }
 
@@ -233,10 +259,16 @@ impl Endpoint {
             if request[0] != PROBE && number(&request[34..42]) % 4 != id as u64 {
                 return Err(ServeError::Refused);
             }
-            let reply = voter
-                .handle(&request)
-                .map_err(ServeError::Storage)?
-                .ok_or(ServeError::Refused)?;
+            let reply = if request[0] == BATCH {
+                let len = payload_len(&request).ok_or(ServeError::Refused)?;
+                let mut body = vec![0; len];
+                stream.read_exact(&mut body)?;
+                voter.handle_batch(&request, &body)
+            } else {
+                voter.handle(&request)
+            }
+            .map_err(ServeError::Storage)?
+            .ok_or(ServeError::Refused)?;
             stream.write_all(&reply)?;
             stream.flush()?;
         }

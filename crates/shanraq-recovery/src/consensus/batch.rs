@@ -1,0 +1,121 @@
+//! One durability barrier per voter for consecutive new slots.
+//! A group is a transport optimization, never an atomic business transaction.
+use super::*;
+
+pub(super) const BATCH: u8 = 7;
+
+/// Deliver each header and the same ordered command bytes to the indicated
+/// voter. One response covers the whole payload via the header digest.
+pub trait BatchTransport: Transport {
+    fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies;
+}
+
+fn descriptor(payload: &[u8]) -> Record {
+    let mut body = EMPTY;
+    body[..8].copy_from_slice(&((payload.len() / command::SIZE) as u64).to_be_bytes());
+    body[8..40].copy_from_slice(&Sha256::digest(payload));
+    body
+}
+
+/// Reject invalid counts before allocating or reading a variable-length body.
+pub fn payload_len(header: &Request) -> Option<usize> {
+    let count = usize::try_from(number(&header[BODY..BODY + 8])).ok()?;
+    (header[0] == BATCH && (2..=MAX_GROUP).contains(&count)).then(|| count * command::SIZE)
+}
+
+impl Voter {
+    /// Append only a complete, canonical group at the next empty slot.
+    /// On disk every command remains an ordinary independently replayable vote.
+    pub fn handle_batch(
+        &mut self,
+        header: &Request,
+        payload: &[u8],
+    ) -> Result<Option<Reply>, Error> {
+        if self.disabled {
+            return Err(Error::RecoveryRequired);
+        }
+        let start = self.votes.len();
+        if payload_len(header) != Some(payload.len())
+            || header[1] != self.id
+            || header[2..34] != self.seed
+            || self.ballot == 0
+            || number(&header[34..42]) != self.ballot
+            || number(&header[42..BODY]) != start as u64
+            || header[BODY..] != descriptor(payload)
+        {
+            return Ok(None);
+        }
+        let mut frame = *header;
+        frame[0] = ACCEPT;
+        let mut head = self.head;
+        let mut bytes =
+            Vec::with_capacity((payload.len() / command::SIZE) * (frame.len() + head.len()));
+        for (offset, value) in payload.chunks_exact(command::SIZE).enumerate() {
+            let record: &Record = value.try_into().unwrap();
+            if !canonical(record) {
+                return Ok(None);
+            }
+            frame[42..BODY].copy_from_slice(&((start + offset) as u64).to_be_bytes());
+            frame[BODY..].copy_from_slice(record);
+            head = chain(head, &frame);
+            bytes.extend_from_slice(&frame);
+            bytes.extend_from_slice(&head);
+        }
+        self.disabled = true;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        self.head = head;
+        for value in payload.chunks_exact(command::SIZE) {
+            self.votes.push((self.ballot, value.try_into().unwrap()));
+        }
+        self.activity = self.activity.wrapping_add(1);
+        self.disabled = false;
+        Ok(Some(response(header, self.ballot, &EMPTY)))
+    }
+}
+
+impl Coordinator {
+    /// Submit 1..=MAX_GROUP ready commands in order. Invalid encodings fail
+    /// before voting. Each ordered command gets its own business result.
+    /// UnknownOutcome may leave a recoverable prefix. Recover before retrying.
+    pub fn submit_batch(
+        &mut self,
+        net: &mut impl BatchTransport,
+        commands: &[Command<'_>],
+    ) -> Result<Vec<Result<Outcome, Error>>, Fault> {
+        if !(1..=MAX_GROUP).contains(&commands.len()) {
+            return Err(Error::InvalidGroupSize.into());
+        }
+        if commands.len() == 1 {
+            let value = commands[0].encode()?;
+            return Ok(vec![self.choose(net, &value)?]);
+        }
+        let mut payload = Vec::with_capacity(commands.len() * command::SIZE);
+        for command in commands {
+            payload.extend_from_slice(&command.encode()?);
+        }
+        let frames = self.frames(BATCH, &descriptor(&payload));
+        let replies = net.broadcast_batch(frames, &payload);
+        self.collect(&frames, replies, BATCH)?;
+        payload
+            .chunks_exact(command::SIZE)
+            .map(|bytes| self.apply_decision(Command::decode(bytes.try_into().unwrap())?))
+            .collect()
+    }
+}
+
+impl Election<'_> {
+    /// Retain leadership on preflight errors. Quorum loss disables the writer.
+    pub fn submit_batch(
+        &mut self,
+        net: &mut impl BatchTransport,
+        commands: &[Command<'_>],
+    ) -> Result<Vec<Result<Outcome, Error>>, Fault> {
+        let leader = self.leader.as_mut().ok_or(Fault::NoQuorum)?;
+        let result = leader.submit_batch(net, commands);
+        if !leader.active.contains(&true) {
+            self.leader = None;
+        }
+        result
+    }
+}

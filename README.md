@@ -137,6 +137,10 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
+## Parallel replication and ready batches
+
+The mTLS adapter can send a round to three voters concurrently. With a ready queue, `submit_batch` shares one disk sync per voter across up to 128 commands. Each command keeps its own outcome. Review the [recovery contract](crates/shanraq-recovery/CONSENSUS.md#parallel-replication-and-ready-batches) before retrying interrupted writes. Run `python3 benchmarks/cluster.py --parallel --smoke` for a quick local check. The [benchmark guide](benchmarks/README.md#parallel-replication) separates parallel delivery from grouping.
+
 ## Three-voter replication
 
 Run `python3 benchmarks/cluster.py --smoke` with the prerequisites below. The [cluster benchmark](benchmarks/README.md#three-voter-replication) compares fresh and reused mutual TLS connections over loopback. It isolates a voter for 16 payments, [copies the missing commands](crates/shanraq-recovery/CONSENSUS.md#returning-voters) and checks that the repaired voter can join a different majority. Only the original intact journals are eligible. The benchmark uses four local processes and synthetic balances.

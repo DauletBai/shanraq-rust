@@ -5,6 +5,9 @@
 use super::*;
 use std::io::{Read, Seek, Write};
 
+mod batch;
+use batch::BATCH;
+pub use batch::{BatchTransport, payload_len};
 mod election;
 mod replication;
 pub use election::Election;
@@ -23,6 +26,8 @@ const EMPTY: Record = [0; command::SIZE];
 pub type Request = [u8; BODY + command::SIZE];
 /// Request fingerprint, numeric result and optional command.
 pub type Reply = [u8; 40 + command::SIZE];
+pub type Frames = [Option<Request>; 3];
+pub type Replies = [Option<Reply>; 3];
 type Vote = (u64, Record);
 type Digest32 = [u8; 32];
 
@@ -30,6 +35,11 @@ type Digest32 = [u8; 32];
 /// route to independently provisioned voters 0, 1 and 2 on a trusted link.
 pub trait Transport {
     fn exchange(&mut self, voter: u8, request: &Request) -> Option<Reply>;
+
+    /// Replies must stay indexed by voter, regardless of completion order.
+    fn broadcast(&mut self, frames: Frames) -> Replies {
+        std::array::from_fn(|id| self.exchange(id as u8, frames[id].as_ref()?))
+    }
 }
 
 #[derive(Debug)]
@@ -172,9 +182,7 @@ impl Voter {
                 self.votes.get(slot).copied().unwrap_or((0, EMPTY))
             }
             ACCEPT if self.ballot == ballot && slot <= self.votes.len() => {
-                if self.votes.get(slot).is_some_and(|v| v.0 >= ballot)
-                    || !matches!(Command::decode(&value).and_then(|c|c.encode()), Ok(v) if v==value)
-                {
+                if self.votes.get(slot).is_some_and(|v| v.0 >= ballot) || !canonical(&value) {
                     return Ok(None);
                 }
                 (ballot, EMPTY)
@@ -202,16 +210,22 @@ impl Voter {
         if !replay && matches!(r[0], PREPARE | ACCEPT | HEARTBEAT) {
             self.activity = self.activity.wrapping_add(1);
         }
-        let mut reply = [0; 40 + command::SIZE];
-        reply[32..40].copy_from_slice(&num.to_be_bytes());
-        reply[40..].copy_from_slice(&body);
-        let digest = Sha256::new()
-            .chain_update(r)
-            .chain_update(&reply[32..])
-            .finalize();
-        reply[..32].copy_from_slice(&digest);
-        Ok(Some(reply))
+        Ok(Some(response(r, num, &body)))
     }
+}
+fn canonical(value: &Record) -> bool {
+    matches!(Command::decode(value).and_then(|c|c.encode()), Ok(v) if v==*value)
+}
+fn response(r: &Request, num: u64, body: &Record) -> Reply {
+    let mut reply = [0; 40 + command::SIZE];
+    reply[32..40].copy_from_slice(&num.to_be_bytes());
+    reply[40..].copy_from_slice(body);
+    let digest = Sha256::new()
+        .chain_update(r)
+        .chain_update(&reply[32..])
+        .finalize();
+    reply[..32].copy_from_slice(&digest);
+    reply
 }
 
 /// One coordinator for a fixed ballot. Never clone or reuse its ballot.
@@ -276,6 +290,10 @@ impl Coordinator {
     ) -> Result<Result<Outcome, Error>, Fault> {
         let cmd = Command::decode(value)?;
         self.round(net, ACCEPT, value)?;
+        self.apply_decision(cmd)
+    }
+
+    fn apply_decision(&mut self, cmd: Command<'_>) -> Result<Result<Outcome, Error>, Fault> {
         self.next += 1;
         match cmd.apply(&mut self.day) {
             Ok((outcome, _)) => Ok(Ok(outcome)),
@@ -304,21 +322,33 @@ impl Coordinator {
         kind: u8,
         value: &Record,
     ) -> Result<Vec<Vote>, Fault> {
-        let mut req = self.frame(kind, self.next, value);
+        let frames = self.frames(kind, value);
+        let replies = net.broadcast(frames);
+        self.collect(&frames, replies, kind)
+    }
+
+    fn frames(&self, kind: u8, value: &Record) -> Frames {
+        let frame = self.frame(kind, self.next, value);
+        std::array::from_fn(|id| {
+            self.active[id].then(|| {
+                let mut req = frame;
+                req[1] = id as u8;
+                req
+            })
+        })
+    }
+
+    fn collect(&mut self, frames: &Frames, replies: Replies, kind: u8) -> Result<Vec<Vote>, Fault> {
         let mut votes = Vec::with_capacity(3);
         for (id, active) in self.active.iter_mut().enumerate() {
-            if !*active {
-                continue;
-            }
             *active = false;
-            req[1] = id as u8;
-            let Some(reply) = net.exchange(req[1], &req) else {
+            let (Some(req), Some(reply)) = (&frames[id], &replies[id]) else {
                 continue;
             };
-            let Some(vote) = verify(&req, &reply) else {
+            let Some(vote) = verify(req, reply) else {
                 continue;
             };
-            if matches!(kind, ACCEPT | HEARTBEAT) && vote.0 != self.ballot {
+            if matches!(kind, ACCEPT | HEARTBEAT | BATCH) && vote != (self.ballot, EMPTY) {
                 continue;
             }
             votes.push(vote);
@@ -326,7 +356,7 @@ impl Coordinator {
         }
         if votes.len() < 2 {
             self.active = [false; 3];
-            return Err(if kind == ACCEPT {
+            return Err(if matches!(kind, ACCEPT | BATCH) {
                 Fault::UnknownOutcome
             } else {
                 Fault::NoQuorum

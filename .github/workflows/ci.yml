@@ -35,3 +35,5 @@ jobs:
         run: python3 benchmarks/run.py --groups --smoke > "$RUNNER_TEMP/groups-smoke.json"
       - name: Check three-voter replication and suffix recovery
         run: python3 benchmarks/cluster.py --smoke > "$RUNNER_TEMP/cluster-smoke.json"
+      - name: Verify parallel fan-out and durable payment batches
+        run: python3 benchmarks/cluster.py --parallel --smoke > "$RUNNER_TEMP/parallel-smoke.json"

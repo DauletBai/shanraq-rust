@@ -460,3 +460,175 @@ fn lost_reply_needs_no_rewrite_and_a_higher_promise_is_preserved() {
     assert_eq!(net.nodes[2].votes.len(), 1);
     assert!(!leader.active[2]);
 }
+
+impl BatchTransport for Cluster {
+    fn broadcast_batch(&mut self, frames: Frames, payload: &[u8]) -> Replies {
+        std::array::from_fn(|id| {
+            if self.online & (1 << id) == 0 {
+                return None;
+            }
+            let reply = self.nodes[id]
+                .handle_batch(frames[id].as_ref()?, payload)
+                .unwrap();
+            if self.replies & (1 << id) == 0 {
+                None
+            } else {
+                reply
+            }
+        })
+    }
+}
+
+#[test]
+fn batch_and_serial_have_identical_logs_and_ordered_outcomes() {
+    let mut serial = Cluster::new("batch-control");
+    let mut grouped = Cluster::new("batch-group");
+    let mut a = Coordinator::campaign(BOOK, 4, &mut serial).unwrap();
+    let mut b = Coordinator::campaign(BOOK, 4, &mut grouped).unwrap();
+    let commands = || {
+        [
+            pay("a", 25),
+            pay("b", 85),
+            pay("a", 25),
+            pay("a", 27),
+            pay("c", 5),
+            Command::Close,
+        ]
+    };
+    let expected: Vec<_> = commands()
+        .into_iter()
+        .map(|c| a.submit(&mut serial, c).unwrap())
+        .collect();
+    let actual = b.submit_batch(&mut grouped, &commands()).unwrap();
+    assert!(actual[3].is_err());
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    for (x, y) in serial.nodes.iter().zip(&grouped.nodes) {
+        assert_eq!(x.head, y.head);
+        assert_eq!(x.votes, y.votes);
+    }
+    grouped.restart();
+    let recovered = Coordinator::campaign(BOOK, 8, &mut grouped).unwrap();
+    assert_eq!(recovered.decided(), 6);
+    assert_eq!(a.day().journal(), recovered.day().journal());
+}
+
+#[test]
+fn batch_size_and_canonical_payload_checked_before_mutation() {
+    let mut net = Cluster::new("batch-input");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    let oversized: Vec<_> = (0..=MAX_GROUP).map(|_| pay("x", 1)).collect();
+    for invalid in [&[][..], &oversized[..], &[pay("ok", 1), pay("", 1)][..]] {
+        assert!(leader.submit_batch(&mut net, invalid).is_err());
+    }
+    assert_eq!(leader.decided(), 0);
+    let valid = pay("x", 1).encode().unwrap();
+    let mut bad = valid;
+    bad[0] = 255;
+    let payload = [valid, bad].concat();
+    let mut body = EMPTY;
+    body[..8].copy_from_slice(&2u64.to_be_bytes());
+    body[8..40].copy_from_slice(&Sha256::digest(&payload));
+    let mut req = leader.frame(BATCH, 0, &body);
+    let node = &mut net.nodes[0];
+    let before = node.head;
+    assert!(node.handle_batch(&req, &payload).unwrap().is_none());
+    assert!(
+        node.handle_batch(&req, &[valid, valid].concat())
+            .unwrap()
+            .is_none()
+    );
+    assert!(node.handle_batch(&req, &valid).unwrap().is_none());
+    req[BODY..BODY + 8].fill(255);
+    assert_eq!(payload_len(&req), None);
+    assert_eq!(node.head, before);
+    assert!(node.votes.is_empty());
+    let outcomes = leader
+        .submit_batch(&mut net, &oversized[..MAX_GROUP])
+        .unwrap();
+    assert_eq!(outcomes.len(), MAX_GROUP);
+    assert_eq!(leader.day().journal().len(), 1);
+}
+
+#[test]
+fn batch_loss_demotes_and_same_ids_recover_without_duplicates() {
+    use std::time::{Duration, Instant};
+    let mut net = Cluster::new("batch-unknown");
+    let t = Instant::now();
+    let mut leader = Election::new(BOOK, 0, Duration::from_secs(1), t).unwrap();
+    assert!(leader.tick(t + Duration::from_secs(2), &mut net).unwrap());
+    let commands = [pay("x", 3), pay("y", 8)];
+    assert!(leader.submit_batch(&mut net, &[]).is_err());
+    assert!(leader.ballot().is_some());
+    net.replies = 1;
+    assert!(matches!(
+        leader.submit_batch(&mut net, &commands),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert!(leader.ballot().is_none());
+    net.restart();
+    net.replies = 7;
+    let mut next = Coordinator::campaign(BOOK, 12, &mut net).unwrap();
+    assert_eq!(next.day().journal().len(), 2);
+    assert!(
+        next.submit_batch(&mut net, &commands)
+            .unwrap()
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert_eq!(next.day().journal().len(), 2);
+}
+
+#[test]
+fn partial_unacknowledged_batch_recovers_only_complete_slots() {
+    let mut net = Cluster::new("batch-partial");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    net.online = 1;
+    let commands = [pay("x", 2), pay("y", 4), pay("z", 8)];
+    assert!(matches!(
+        leader.submit_batch(&mut net, &commands),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert!(leader.day().journal().is_empty());
+    net.nodes.clear();
+    // Simulate a crash after just the first ACCEPT reached storage.
+    let file = net.dir.join("0");
+    let boundary = 32 + 2 * (BODY + command::SIZE + 32) as u64;
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, &original[..boundary as usize + 1]).unwrap();
+    assert!(Voter::open(BOOK, 0, &file).is_err());
+    fs::write(&file, &original[..boundary as usize]).unwrap();
+    net.restart();
+    net.online = 7;
+    let mut next = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    assert_eq!(next.decided(), 1);
+    assert!(
+        next.submit_batch(&mut net, &commands)
+            .unwrap()
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert_eq!(next.day().journal().len(), 3);
+}
+
+#[test]
+fn batch_repair_rotates_majority_and_fences_old_leader() {
+    let mut net = Cluster::new("batch-catchup");
+    let mut leader = Coordinator::campaign(BOOK, 4, &mut net).unwrap();
+    net.online = 3;
+    leader
+        .submit_batch(&mut net, &[pay("a", 2), pay("b", 3)])
+        .unwrap();
+    net.online = 7;
+    assert_eq!(leader.catch_up(&mut net, 2).unwrap(), 2);
+    net.online = 6;
+    leader
+        .submit_batch(&mut net, &[pay("c", 1), pay("d", 4)])
+        .unwrap();
+    let next = Coordinator::campaign(BOOK, 8, &mut net).unwrap();
+    assert_eq!(next.day().journal(), leader.day().journal());
+    assert!(matches!(
+        leader.submit_batch(&mut net, &[pay("e", 1), pay("f", 4)]),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert_eq!(leader.decided(), 4);
+}

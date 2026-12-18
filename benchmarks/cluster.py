@@ -27,6 +27,28 @@ def fingerprint():
     return digest.hexdigest()
 
 
+def check_journal(path, voter, prefix):
+    """Verify all chain links, slots and payment IDs after the timed window."""
+    data = path.read_bytes()
+    frames = 1 + prefix + (2 if voter else 0)
+    assert len(data) == 32 + frames * 286
+    digest = data[:32]
+    commands = []
+    for i in range(frames):
+        start = 32 + 286 * i
+        request = data[start:start+254]
+        digest = hashlib.sha256(digest + request).digest()
+        assert digest == data[start+254:start+286]
+        assert request[1] == voter and int.from_bytes(request[34:42], "big") == 4
+        if i == 0:
+            assert request[0] == 1
+            continue
+        assert request[0] == 3 and int.from_bytes(request[42:50], "big") == i - 1
+        assert request[51:115].rstrip(b"\0") == f"payment-{min(i, prefix+1)}".encode()
+        commands.append(request[50:])
+    return commands
+
+
 def measure(binary, case):
     name, warmup, count = case["name"], case["warmup"], case["count"]
     with tempfile.TemporaryDirectory(prefix="shanraq-cluster-") as tmp:
@@ -34,27 +56,30 @@ def measure(binary, case):
         credentials(folder)
         voters = []
         try:
+            transport = "fresh" if name == "fresh" else "reuse"
             for i in range(3):
-                voters.append(subprocess.Popen([binary, "voter", str(i), "new", name],
+                voters.append(subprocess.Popen([binary, "voter", str(i), "new", transport],
                                                cwd=tmp, stdout=subprocess.PIPE, bufsize=0))
             addresses = list(map(line, voters))
             raw = subprocess.check_output([binary, "candidate", "0", *addresses, name,
                                            str(warmup), str(count)], cwd=tmp, timeout=120)
             campaign, elapsed, repair, samples = json.loads(raw)
-            assert len(samples) == count and min(samples) > 0 and elapsed >= sum(samples)
+            groups = count // case.get("width", 1)
+            assert len(samples) == groups and min(samples) > 0 and elapsed >= sum(samples)
             assert campaign > 0 and repair > 0
             # Prepare, payments, gap and (on 1 and 2) final payment + retry.
+            histories = []
             for i, voter in enumerate(voters):
-                frames = 1 + warmup + count + 16 + (2 if i else 0)
                 assert voter.poll() is None
-                assert (folder / f"voter-{i}.journal").stat().st_size == 32 + frames * 286
+                histories.append(check_journal(folder / f"voter-{i}.journal", i, warmup + count + 16))
+            assert histories[0] == histories[1][:-2] and histories[1] == histories[2]
         finally:
             for child in voters:
                 stop(child)
     ordered = sorted(samples)
     return dict(campaign_ns=campaign, elapsed_ns=elapsed, repair_ns=repair,
-                first_ns=samples[0], p95_ns=ordered[(count*95-1)//100],
-                p99_ns=ordered[(count*99-1)//100], samples_ns=samples,
+                first_ns=samples[0], p95_ns=ordered[(groups*95-1)//100],
+                p99_ns=ordered[(groups*99-1)//100], samples_ns=samples,
                 ops_s=count * 1e9 / elapsed, errors=0)
 
 
@@ -64,6 +89,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--rounds", type=int, default=5, choices=range(3, 16, 2))
+    parser.add_argument("--parallel", action="store_true", help="compare serial and parallel replication with ready groups")
     args = parser.parse_args()
     os.umask(0o077)
     digest = fingerprint()
@@ -72,6 +98,12 @@ def main():
     cases = [dict(name=name, mode=mode, warmup=0 if mode == "cold" else (2 if args.smoke else 32),
                   count=4 if args.smoke else 256, runs=[])
              for mode in ("cold", "warm") for name in ("fresh", "reuse")]
+    if args.parallel:
+        profiles = [("reuse", 1), ("parallel-1", 1), ("parallel-8", 8),
+                    ("serial-32", 32), ("parallel-32", 32)]
+        cases = [dict(name=name, width=width, mode=mode, warmup=0 if mode == "cold" else 32,
+                      count=32 if args.smoke else 1024, runs=[])
+                 for mode in ("cold", "warm") for name, width in profiles]
     cpu = platform.machine()
     if sys.platform == "darwin":
         cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
@@ -84,6 +116,9 @@ def main():
                   latency="serial payments through receipt verification, nearest rank per round",
                   cold="new processes after campaign, no warmup, OS caches retained",
                   warm="untimed prefix after campaign", repair="separate 16-command link gap")
+    if args.parallel:
+        report.update(suite="parallel", transport="loopback mTLS 1.3, reused up to 256 exchanges",
+                      latency="one sample per ready group through final receipt, nearest rank per round")
     for i in range(rounds):
         for case in cases[::1 if i % 2 == 0 else -1]:
             case["runs"].append(measure(binary, case))

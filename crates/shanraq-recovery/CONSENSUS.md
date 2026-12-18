@@ -6,9 +6,25 @@ Use a fresh book ID for each cluster and business day. Provision voters 0, 1 and
 
 The design follows the majority and highest-accepted-value rules in [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf). One prepare covers all slots. In manual mode the caller assigns strictly increasing, unique, nonzero ballot numbers across restarts. A campaign must collect at least two promises. Each promise reports the length of that voter's accepted history. For each position up to the longest history the coordinator reads the votes, selects the highest accepted ballot and proposes that command again. It only proceeds after a majority stores the value. A lost voter stays excluded until explicit catch-up or a new campaign.
 
-The coordinator processes new commands serially. Every wire-encodable command, including a duplicate or a business rejection, takes one log position. The settlement engine applies the ordered command after quorum and determines its outcome. A log position is distinct from a posting sequence. Invalid identifiers fail before voting. Keep the command, original ID and business day stable when retrying. An unconfirmed command can still be chosen by a later ballot.
+The coordinator applies decided commands in slot order. Every wire-encodable command, including a duplicate or a business rejection, takes one log position. The settlement engine applies the ordered command after quorum and determines its outcome. A log position is distinct from a posting sequence. Invalid identifiers fail before voting. Keep the command, original ID and business day stable when retrying. An unconfirmed command can still be chosen by a later ballot.
 
 A higher ballot that obtains a majority prevents older ballots from deciding new slots. Any two majorities intersect. A coordinator that cannot establish the outcome stops. Discard it and campaign again with a higher ballot. A local day view represents a decided prefix and can be stale. Consult the newly recovered coordinator before reconciling.
+
+## Parallel replication and ready batches
+
+Use `Network::into_parallel()` with the optional mTLS adapter. Each of three persistent workers owns one peer connection and a bounded request channel. The driver dispatches all active requests before collecting responses by voter ID. Every round drains all requested outcomes, including failures and timeouts. A slow third voter can still delay the round. A majority of distinct verified replies is sufficient. The sequential transport remains available. Single-peer probes and catch-up reads use the same authenticated lanes.
+
+```rust,ignore
+let mut links = network.into_parallel()?;
+let mut leader = Coordinator::campaign(book, ballot, &mut links)?;
+let outcomes = leader.submit_batch(&mut links, &commands)?;
+```
+
+Both the coordinator and an elected leader accept 1 through 128 ready commands. One uses the existing single-command frame. Larger batches use opcode 7 with a starting slot, a big-endian count and SHA-256 of the ordered encoded commands. The receiver bounds the body before reading it and checks the ballot owner, book, destination, next slot, digest and canonical command bytes. A response binds the full header. Upgrade all participants before using batches. Unsupported requests may leave the outcome unknown.
+
+A voter appends the same chained ACCEPT records as sequential processing and calls sync_all once before acknowledgement. Replay, election and catch-up still work one slot at a time. Malformed input fails before a batch vote. A valid group can include a duplicate, a queued payment or a business rejection. Inspect each result in order.
+
+A batch is not an atomic transfer across accounts. A crash can leave a complete prefix or a torn record. Never acknowledge a partial reply. On UnknownOutcome retire the leader, recover through a higher campaign and reconcile the original IDs before retrying. Preserve damaged journals for investigation. Simulated crashes do not establish power-loss durability.
 
 ## Returning voters
 
