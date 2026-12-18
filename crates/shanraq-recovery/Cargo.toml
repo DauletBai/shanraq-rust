@@ -15,3 +15,11 @@ shanraq-core.workspace = true
 shanraq-ledger.workspace = true
 sha2 = "0.10.9"
 shanraq-rtgs = { path = "../shanraq-rtgs" }
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["std", "ring"] }
+
+[features]
+mtls = ["dep:rustls"]
+
+[[example]]
+name = "automatic"
+required-features = ["mtls"]

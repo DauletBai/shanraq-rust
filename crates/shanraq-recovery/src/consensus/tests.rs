@@ -229,3 +229,88 @@ fn minority_may_survive_unknown_outcome_but_cannot_respond() {
         .unwrap();
     assert_eq!(successor.day().journal().len(), 1);
 }
+
+use std::time::{Duration, Instant};
+
+#[test]
+fn healthy_majority_prevents_preemption_then_stale_leader_is_fenced() {
+    let mut net = Cluster::new("elect");
+    let start = Instant::now();
+    let at = |n| start + Duration::from_millis(n);
+    let base = Duration::from_millis(10);
+    let mut a = Election::new(BOOK, 0, base, start).unwrap();
+    let mut b = Election::new(BOOK, 1, base, start).unwrap();
+    assert!(!a.tick(at(9), &mut net).unwrap());
+    assert!(a.tick(at(10), &mut net).unwrap());
+    a.submit(&mut net, pay("p", 7)).unwrap().unwrap();
+    let bytes = net.nodes[0].file.metadata().unwrap().len();
+    for t in 11..61 {
+        assert!(a.tick(at(t), &mut net).unwrap());
+        assert!(!b.tick(at(t), &mut net).unwrap());
+    }
+    assert_eq!(net.nodes[0].file.metadata().unwrap().len(), bytes);
+    net.online = 6;
+    assert!(!b.tick(at(79), &mut net).unwrap());
+    assert!(b.tick(at(80), &mut net).unwrap());
+    assert!(b.ballot() > a.ballot());
+    net.online = 7;
+    assert!(matches!(
+        a.submit(&mut net, pay("late", 6)),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert!(a.day().is_none());
+    b.submit(&mut net, pay("p", 7)).unwrap().unwrap();
+    b.submit(&mut net, pay("other", 8)).unwrap().unwrap();
+    assert_eq!(b.day().unwrap().journal().len(), 2);
+    assert_eq!(b.day().unwrap().balance("A").unwrap().booked, usd(85));
+}
+
+#[test]
+fn demotion_and_automatic_recovery_after_an_ambiguous_write() {
+    let mut net = Cluster::new("demote");
+    let start = Instant::now();
+    let base = Duration::from_millis(10);
+    let mut c = Election::new(BOOK, 2, base, start).unwrap();
+    assert!(c.tick(start + base * 3, &mut net).unwrap());
+    let first = c.ballot();
+    net.replies = 1;
+    assert!(matches!(
+        c.submit(&mut net, pay("lost", 10)),
+        Err(Fault::UnknownOutcome)
+    ));
+    assert_eq!(c.ballot(), None);
+    net.online = 1;
+    assert!(!c.tick(start + base * 7, &mut net).unwrap());
+    assert!(matches!(
+        c.submit(&mut net, pay("blocked", 1)),
+        Err(Fault::NoQuorum)
+    ));
+    net.restart();
+    net.replies = 7;
+    net.online = 6;
+    assert!(!c.tick(start + base * 8, &mut net).unwrap());
+    assert!(c.tick(start + base * 11, &mut net).unwrap());
+    assert!(c.ballot() > first);
+    c.submit(&mut net, pay("lost", 10)).unwrap().unwrap();
+    assert_eq!(c.day().unwrap().journal().len(), 1);
+    net.online = 2;
+    assert!(!c.tick(start + base * 12, &mut net).unwrap());
+    assert!(c.day().is_none());
+}
+
+#[test]
+fn election_rejects_invalid_settings_and_ballot_exhaustion() {
+    let now = Instant::now();
+    let base = Duration::from_secs(1);
+    assert!(Election::new(BOOK, 3, base, now).is_err());
+    assert!(Election::new(BOOK, 0, Duration::ZERO, now).is_err());
+    let mut net = Cluster::new("exhaust");
+    Coordinator::campaign(BOOK, u64::MAX, &mut net).unwrap();
+    let mut c = Election::new(BOOK, 0, base, now).unwrap();
+    assert!(!c.tick(now, &mut net).unwrap());
+    assert!(matches!(
+        c.tick(now + base, &mut net),
+        Err(Fault::Inconsistent)
+    ));
+    assert_eq!(c.ballot(), None);
+}

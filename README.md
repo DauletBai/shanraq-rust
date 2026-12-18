@@ -137,7 +137,19 @@ The [messaging engine](crates/shanraq-iso20022/README.md) uses a single-instruct
 cargo run --offline --locked -p shanraq-iso20022 --example exchange -- ./sample-reports
 ```
 
-## Distributed RTGS drill
+## Automatic failover over mutual TLS
+
+Run this from the repository root after `cargo fetch --locked`. Use macOS or Linux, Python 3.9+ with TLS 1.3, a C toolchain and OpenSSL 3 on PATH.
+
+```sh
+python3 crates/shanraq-recovery/examples/automatic.py
+```
+
+Three voting processes and two candidates use disposable credentials on loopback. The drill stops the leader and one voter. The standby wins a higher ballot, retries the original USD 20 payment and posts another USD 5. Losing the second voter stops writes. Reopening the three logs must recover exactly two postings and USD 75 per account. The script removes its temporary keys and journals on exit.
+
+The optional `mtls` feature adds rustls only to the network adapter. Read the [election rules and limits](crates/shanraq-recovery/CONSENSUS.md#automatic-failover) before modifying the drill. This is a single-host exercise with synthetic data.
+
+## Manual distributed RTGS drill
 
 Run three local voting processes with a separate append-only file for each. The example uses only loopback TCP. Use a new private directory and fictional balances.
 

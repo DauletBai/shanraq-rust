@@ -5,6 +5,13 @@
 use super::*;
 use std::io::{Read, Seek, Write};
 
+mod election;
+pub use election::Election;
+#[cfg(feature = "mtls")]
+pub mod mtls;
+
+const PROBE: u8 = 4;
+const HEARTBEAT: u8 = 5;
 const PREPARE: u8 = 1;
 const READ: u8 = 2;
 const ACCEPT: u8 = 3;
@@ -73,6 +80,7 @@ pub struct Voter {
     id: u8,
     seed: Digest32,
     ballot: u64,
+    activity: u64,
     votes: Vec<Vote>,
     head: Digest32,
     disabled: bool,
@@ -107,6 +115,7 @@ impl Voter {
             id,
             seed,
             ballot: 0,
+            activity: 0,
             votes: Vec::new(),
             head,
             disabled: false,
@@ -141,10 +150,16 @@ impl Voter {
             return Ok(None);
         };
         let value: Record = r[BODY..].try_into().unwrap();
-        if ballot == 0 {
+        if ballot == 0 && r[0] != PROBE {
             return Ok(None);
         }
         let (num, body) = match r[0] {
+            PROBE if !replay && ballot == 0 && slot == 0 && value == EMPTY => {
+                let mut observation = EMPTY;
+                observation[..8].copy_from_slice(&self.activity.to_be_bytes());
+                (self.ballot, observation)
+            }
+            HEARTBEAT if !replay && self.ballot == ballot && value == EMPTY => (ballot, EMPTY),
             PREPARE if slot == 0 && value == EMPTY && ballot > self.ballot => {
                 (self.votes.len() as u64, EMPTY)
             }
@@ -161,7 +176,7 @@ impl Voter {
             }
             _ => return Ok(None),
         };
-        if r[0] != READ {
+        if matches!(r[0], PREPARE | ACCEPT) {
             self.disabled = true;
             if !replay {
                 let digest = chain(self.head, r);
@@ -178,6 +193,9 @@ impl Voter {
                 self.votes[slot] = (ballot, value)
             }
             self.disabled = false;
+        }
+        if !replay && matches!(r[0], PREPARE | ACCEPT | HEARTBEAT) {
+            self.activity = self.activity.wrapping_add(1);
         }
         let mut reply = [0; 40 + command::SIZE];
         reply[32..40].copy_from_slice(&num.to_be_bytes());
@@ -288,18 +306,13 @@ impl Coordinator {
             let Some(reply) = net.exchange(req[1], &req) else {
                 continue;
             };
-            let expected = Sha256::new()
-                .chain_update(req)
-                .chain_update(&reply[32..])
-                .finalize();
-            if reply[..32] != expected[..] {
+            let Some(vote) = verify(&req, &reply) else {
+                continue;
+            };
+            if matches!(kind, ACCEPT | HEARTBEAT) && vote.0 != self.ballot {
                 continue;
             }
-            let num = number(&reply[32..40]);
-            if kind == ACCEPT && num != self.ballot {
-                continue;
-            }
-            votes.push((num, reply[40..].try_into().unwrap()));
+            votes.push(vote);
             *active = true;
         }
         if votes.len() < 2 {
@@ -312,6 +325,17 @@ impl Coordinator {
         }
         Ok(votes)
     }
+}
+
+fn verify(req: &Request, reply: &Reply) -> Option<Vote> {
+    let expected = Sha256::new()
+        .chain_update(req)
+        .chain_update(&reply[32..])
+        .finalize();
+    if reply[..32] != expected[..] {
+        return None;
+    }
+    Some((number(&reply[32..40]), reply[40..].try_into().unwrap()))
 }
 
 #[cfg(test)]
