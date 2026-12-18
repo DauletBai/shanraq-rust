@@ -8,7 +8,9 @@
 
 <p align="center">
   <a href="https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml"><img src="https://github.com/DauletBai/shanraq-rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Shanraq Rust CI on main"></a>
-  · <a href="LICENSE">MIT License</a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-dc302e" alt="Rust 1.89 or newer for the workspace"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/edition-2024-53545c" alt="Rust edition 2024"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16845b" alt="MIT License"></a>
 </p>
 
 A small Rust foundation for exploring central bank settlement and commercial bank participation. The first local example models real-time gross settlement (RTGS) by processing each instruction individually and immediately against synthetic balances.
