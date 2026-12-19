@@ -8,6 +8,8 @@ use std::io::{Read, Seek, Write};
 
 mod batch;
 use batch::BATCH;
+#[cfg(feature = "latency-profile")]
+pub use batch::journal_timings;
 pub use batch::{BatchTransport, payload_len};
 mod election;
 mod pipeline;

@@ -1,0 +1,139 @@
+diff --git a/examples/shanraq-http/src/native.rs b/examples/shanraq-http/src/native.rs
+index ce3f551..4e19ec9 100644
+--- a/examples/shanraq-http/src/native.rs
++++ b/examples/shanraq-http/src/native.rs
+@@ -37,19 +37,38 @@ struct Parsed<'a, 'b> {
+     length: usize,
+ }
+ 
+-fn parse<'a, 'b>(
++// Scan only newly received bytes. The cursor is relative to the current
++// request, so it survives compaction of a partially queued head. A CR at
++// the end of a read must be checked again when its LF arrives.
++fn head_end(data: &[u8], cursor: &mut usize) -> Result<Option<usize>, StatusCode> {
++    let mut i = *cursor;
++    while i < data.len() {
++        match data[i] {
++            b'\n' => return Err(BAD),
++            b'\r' => {
++                let Some(&next) = data.get(i + 1) else {
++                    break;
++                };
++                if i == 0 || next != b'\n' {
++                    return Err(BAD);
++                }
++                if data[..i].ends_with(b"\r\n") {
++                    return Ok(Some(i + 2));
++                }
++                i += 2;
++            }
++            _ => i += 1,
++        }
++    }
++    *cursor = i;
++    Ok(None)
++}
++
++// head_end has already enforced strict CRLF boundaries.
++fn parse_head<'a, 'b>(
+     head: &'b [u8],
+     fields: &'a mut [httparse::Header<'b>],
+ ) -> Result<Parsed<'a, 'b>, StatusCode> {
+-    if head.starts_with(b"\r\n")
+-        || head.iter().enumerate().any(|(i, &b)| match b {
+-            b'\n' => i == 0 || head[i - 1] != b'\r',
+-            b'\r' => head.get(i + 1) != Some(&b'\n'),
+-            _ => false,
+-        })
+-    {
+-        return Err(BAD);
+-    }
+     let mut raw = httparse::Request::new(fields);
+     match raw.parse(head) {
+         Ok(httparse::Status::Complete(n)) if n == head.len() => {}
+@@ -132,10 +151,10 @@ async fn receive(
+     let unread = std::mem::take(queued);
+     let mut first = unread.start;
+     let mut used = unread.end;
+-    let mut start = first;
++    let mut cursor = 0;
+     let end = loop {
+-        if let Some(i) = space[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
+-            break start + i + 4;
++        if let Some(len) = head_end(&space[first..used], &mut cursor)? {
++            break first + len;
+         }
+         // Compact only a partial head that needs another read. A burst of
+         // complete frames advances through the original buffer in place.
+@@ -147,7 +166,6 @@ async fn receive(
+         if used == HEAD {
+             return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+         }
+-        start = used.saturating_sub(3);
+         let n = socket.read(&mut space[used..HEAD]).await.map_err(|_| BAD)?;
+         if n == 0 {
+             return if used == 0 { Ok(None) } else { Err(BAD) };
+@@ -156,7 +174,7 @@ async fn receive(
+     };
+     let (head, body) = space.split_at_mut(end);
+     let mut fields = [httparse::EMPTY_HEADER; 32];
+-    let parsed = parse(&head[first..], &mut fields)?;
++    let parsed = parse_head(&head[first..], &mut fields)?;
+     let n = parsed.length;
+     let mut request = Request::builder().method(parsed.method).uri(parsed.path);
+     for h in parsed.headers {
+@@ -423,6 +441,54 @@ mod tests {
+     use super::*;
+     use std::hint::black_box;
+ 
++    fn parse<'a, 'b>(
++        head: &'b [u8],
++        fields: &'a mut [httparse::Header<'b>],
++    ) -> Result<Parsed<'a, 'b>, StatusCode> {
++        if head_end(head, &mut 0)? != Some(head.len()) {
++            return Err(BAD);
++        }
++        parse_head(head, fields)
++    }
++
++    #[test]
++    fn incremental_head_stops_before_body_or_next_request() {
++        let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
++        let wire = [
++            head.as_slice(),
++            b"\n\r\0\xffGET / HTTP/1.1\r\nHost: a\r\n\r\n",
++        ]
++        .concat();
++        for split in 0..head.len() {
++            let mut cursor = 0;
++            let mut queued = b"previous".to_vec();
++            queued.extend_from_slice(&wire[..split]);
++            assert_eq!(head_end(&queued[8..], &mut cursor), Ok(None));
++            assert!(split - cursor <= 1);
++            queued.copy_within(8.., 0);
++            queued.truncate(split);
++            queued.extend_from_slice(&wire[split..]);
++            assert_eq!(head_end(&queued, &mut cursor), Ok(Some(head.len())));
++        }
++    }
++
++    #[test]
++    fn fragmented_heads_require_crlf() {
++        let mut cursor = 0;
++        let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
++        for i in 1..head.len() {
++            assert_eq!(head_end(&head[..i], &mut cursor), Ok(None));
++        }
++        assert_eq!(head_end(head, &mut cursor), Ok(Some(head.len())));
++        for invalid in ["\r\n", "GET /\n", "GET /\rX", "GET /\r\n\n", "GET /\r\n\rX"] {
++            let mut cursor = 0;
++            for i in 0..invalid.len() {
++                assert_eq!(head_end(&invalid.as_bytes()[..i], &mut cursor), Ok(None));
++            }
++            assert_eq!(head_end(invalid.as_bytes(), &mut cursor), Err(BAD));
++        }
++    }
++
+     #[test]
+     fn rejects_ambiguous_or_unsupported_heads() {
+         for head in [

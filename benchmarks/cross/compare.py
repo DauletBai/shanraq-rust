@@ -2,6 +2,8 @@
 import argparse
 import itertools
 import json
+import datetime
+import re
 from pathlib import Path
 from statistics import median
 
@@ -25,12 +27,26 @@ def groups(report):
     return GROUPS
 
 
+def provenance(report):
+    files = report.get("binary_sha256")
+    check(isinstance(files, dict) and set(files) == {"load", "shanraq-http"}
+          and all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)
+                  for h in files.values()) and len(set(files.values())) == 2,
+          "Missing or invalid executable hashes")
+    start, end = [datetime.datetime.fromisoformat(report[k])
+                  for k in ("started_utc", "ended_utc")]
+    check(start.tzinfo and end.tzinfo and start < end, "Invalid run timestamps")
+    return start, end
+
+
 def verify(report, local=False):
     sessions = report["suite"] == "cross-http-sessions"
     expected = groups(report)
-    check((sessions or report["suite"] == "cross-http-native") and report["schema"] == 1
+    check((sessions or report["suite"] == "cross-http-native") and report["schema"] in (1, 2)
           and report["rounds"] == 6 and not report["smoke"] and report["preflight"],
           "Expected a complete six-round native series")
+    if report["schema"] == 2:
+        provenance(report)
     order = report["adapters"]
     check(sorted(order) == sorted(NAMES), "Unexpected adapters")
     if report["system"].startswith("macOS"):
@@ -73,6 +89,12 @@ def verify(report, local=False):
 def compare(first, second, local=False):
     a, b = verify(first, local), verify(second, local)
     check(a.keys() == b.keys(), "Different workloads")
+    check(first["schema"] == second["schema"], "Different archive formats")
+    if first["schema"] == 2:
+        check(first["binary_sha256"] == second["binary_sha256"], "Different executables")
+        start, end = provenance(first)
+        other_start, other_end = provenance(second)
+        check(end <= other_start or other_end <= start, "Overlapping runs")
     if first["system"].startswith("macOS"):
         check(first["power"][0] == second["power"][0], "Mismatched power sources")
     for field in ("suite", "source_sha256", "versions", "rustc", "system", "cpu", "transport", "storage", "latency"):
@@ -84,6 +106,11 @@ def compare(first, second, local=False):
         print("Local measurements ·" if local else "Power ·", first["power"][0], end="\n\n")
     print("Source SHA-256", first["source_sha256"], end="\n\n")
     print("Series started (UTC)", first["started_utc"], "and", second["started_utc"], end="\n\n")
+    if first["schema"] == 2:
+        for name, digest in sorted(first["binary_sha256"].items()):
+            print(f"{name} SHA-256 {digest}\n")
+        print("A and B are separate series of the same executables. B/A shows session drift. "
+              "A change in the leading adapter is flagged for review.\n")
     print(", ".join(f"{name} {version}" for name, version in sorted(first["versions"].items())))
     requests = sum(c["count"]*len(c["runs"]) for s in (first,second) for c in s["cases"])
     print(f"\n{len(a)*12:,} runs · {requests:,} timed requests · 0 errors. Each row includes all 12 rounds.")
@@ -129,6 +156,21 @@ def compare(first, second, local=False):
         profile, clients, warm = group[:3]
         mode = f" · {group[3]}" if len(group) == 4 else ""
         print(f"## {profile.upper()} · {clients} concurrent · {'warm' if warm else 'cold'}{mode}\n")
+        if first["schema"] == 2:
+            print("| Adapter | A/s | B/s | B/A change | A p99 ms | B p99 ms |")
+            print("|---|---:|---:|---:|---:|---:|")
+            leaders = [{}, {}]
+            for name, label in NAMES.items():
+                runs = (a[*group, name], b[*group, name])
+                x, y = [median(r["ops_s"] for r in series) for series in runs]
+                p, q = [median(r["p99_ns"] for r in series) / 1e6 for series in runs]
+                leaders[0][name], leaders[1][name] = x, y
+                print(f"| {label} | {x:,.1f} | {y:,.1f} | {100*(y/x-1):+.2f}% | {p:.3f} | {q:.3f} |")
+            winners = [{k for k, v in column.items() if v == max(column.values())}
+                       for column in leaders]
+            if winners[0] != winners[1] or len(winners[0]) != 1:
+                print("\n**No consistent throughput leader across both series.**")
+            print()
         print("| Adapter | Median/s | Min–max/s | p50 | p95 | p99 | Startup ms | Peak MiB |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|")
         rows = []

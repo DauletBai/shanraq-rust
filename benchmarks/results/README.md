@@ -10,6 +10,17 @@ All measurements used synthetic requests, an Apple M2 and loopback. Three journa
 | [XXXII](xxxii/comparison.md) | [e8ee690](https://github.com/DauletBai/shanraq-rust/commit/e8ee690) | Scheduling, [profiling](xxxii/diagnostic.md), [read-ahead](xxxii/pipeline.md) and [longer transfers](xxxii/longer.md) | Battery |
 | [XXXIII](xxxiii/comparison.md) | [dc8de6c](https://github.com/DauletBai/shanraq-rust/commit/dc8de6c) | Six adapters with adaptive drains and persistent local journal workers, plus a [paired comparison](xxxiii/longer.md) and [validation](xxxiii/verification.md) | Battery |
 | [XXXIV](xxxiv/comparison.md) | [5b50cf6](https://github.com/DauletBai/shanraq-rust/commit/5b50cf67c1dc4fc3bcd3792127c6a5ba253d8d72) | Six adapters, [paired Native builds](xxxiv/paired-comparison.md), [longer payments](xxxiv/longer.md) and [response encoding](xxxiv/verification.md) | Battery |
+| [XXXV](xxxv/README.md) | [Study](xxxv/payments.py) | Payment throughput and tail latency | Battery |
+| [XXXVI](xxxvi/README.md) | [Study](xxxvi/sustained.py) | Extended books and recovery | Battery |
+| [XXXVII](xxxvii/README.md) | [Study](xxxvii/) | Adaptive group commit | Battery |
+| [XXXVIII](xxxviii/README.md) | [972dff4](https://github.com/DauletBai/shanraq-rust/commit/972dff4) | Large bursts and journal latency | Battery |
+| [XXXIX](xxxix/README.md) | [a7e1df2](https://github.com/DauletBai/shanraq-rust/commit/a7e1df2) | Six HTTP adapters and [leaders by metric](xxxix/leaders.md) | Battery |
+| [XL](xl/README.md) | [Candidate patch](xl/native-xl.patch) | Header framing, 128-client [comparisons](xl/comparison.md) and stage profiles | Battery |
+| [XLI](xli/README.md) | [Writer](../../examples/shanraq-http/src/api.rs) | Journal timing and sustained payments | AC |
+| [XLII](xlii/README.md) | [Paired results](xlii/comparison.md) | Adaptive startup deadlines · [Balanced retest](xlii/audit/README.md) | AC |
+| [XLIII](xliii/README.md) | [Paired runner](../cross/paired.py) | Six adapters at 128 warm clients · summary only | Battery |
+
+For XXXV through XLII, use the verification steps in each study. The commands below cover the earlier archive.
 
 Low Power Mode was off during timed comparisons. Keep power conditions, payloads, transport policies, queue limits and run lengths separate. Within XXXIII every adapter shares the same payment implementation. The longer test compares the combined change to XXXII with a common load generator, rotating three binaries through all six orders four times. Use its results to assess the change under that workload. The short HTTP comparison alone does not isolate the writer.
 

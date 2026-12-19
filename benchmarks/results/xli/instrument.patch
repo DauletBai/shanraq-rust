@@ -1,0 +1,145 @@
+diff --git a/crates/shanraq-recovery/Cargo.toml b/crates/shanraq-recovery/Cargo.toml
+index e7c55d3..b38336b 100644
+--- a/crates/shanraq-recovery/Cargo.toml
++++ b/crates/shanraq-recovery/Cargo.toml
+@@ -18,6 +18,7 @@ shanraq-rtgs = { path = "../shanraq-rtgs" }
+ rustls = { version = "0.23.49", optional = true, default-features = false, features = ["std", "ring"] }
+ 
+ [features]
++latency-profile = []
+ mtls = ["dep:rustls"]
+ 
+ [[example]]
+diff --git a/crates/shanraq-recovery/src/consensus/batch.rs b/crates/shanraq-recovery/src/consensus/batch.rs
+index 477a112..de968e4 100644
+--- a/crates/shanraq-recovery/src/consensus/batch.rs
++++ b/crates/shanraq-recovery/src/consensus/batch.rs
+@@ -2,6 +2,18 @@
+ //! A group is a transport optimization, never an atomic business transaction.
+ use super::*;
+ 
++// Separate per-voter buffers keep the diagnostic off the shared write path.
++#[cfg(feature = "latency-profile")]
++static TIMINGS: [std::sync::Mutex<Vec<[u64; 3]>>; 3] =
++    [const { std::sync::Mutex::new(Vec::new()) }; 3];
++
++/// Process-local samples by voter, collected after draining a diagnostic run.
++/// First 1,024 successful batches per voter: preparation, write_all, sync_all (ns).
++#[cfg(feature = "latency-profile")]
++pub fn journal_timings() -> [Vec<[u64; 3]>; 3] {
++    std::array::from_fn(|id| TIMINGS[id].lock().unwrap().clone())
++}
++
+ pub(super) const BATCH: u8 = 7;
+ 
+ /// Deliver each header and the same ordered command bytes to the indicated
+@@ -31,6 +43,8 @@ impl Voter {
+         header: &Request,
+         payload: &[u8],
+     ) -> Result<Option<Reply>, Error> {
++        #[cfg(feature = "latency-profile")]
++        let started = std::time::Instant::now();
+         if self.disabled {
+             return Err(Error::RecoveryRequired);
+         }
+@@ -67,8 +81,24 @@ impl Voter {
+         // allocation or incremental growth between sync and the local reply.
+         self.votes.reserve(records.len());
+         self.disabled = true;
++        #[cfg(feature = "latency-profile")]
++        let prepared = std::time::Instant::now();
+         self.file.write_all(bytes)?;
++        #[cfg(feature = "latency-profile")]
++        let written = std::time::Instant::now();
+         self.file.sync_all()?;
++        #[cfg(feature = "latency-profile")]
++        {
++            let synced = std::time::Instant::now();
++            let mut times = TIMINGS[usize::from(self.id)].lock().unwrap();
++            if times.len() < 1024 {
++                times.push([
++                    (prepared - started).as_nanos() as u64,
++                    (written - prepared).as_nanos() as u64,
++                    (synced - written).as_nanos() as u64,
++                ]);
++            }
++        }
+         self.head = head;
+         for &record in records {
+             self.votes.push((self.ballot, record));
+diff --git a/crates/shanraq-recovery/src/consensus/mod.rs b/crates/shanraq-recovery/src/consensus/mod.rs
+index 074fecf..631dec3 100644
+--- a/crates/shanraq-recovery/src/consensus/mod.rs
++++ b/crates/shanraq-recovery/src/consensus/mod.rs
+@@ -8,6 +8,8 @@ use std::io::{Read, Seek, Write};
+ 
+ mod batch;
+ use batch::BATCH;
++#[cfg(feature = "latency-profile")]
++pub use batch::journal_timings;
+ pub use batch::{BatchTransport, payload_len};
+ mod election;
+ mod pipeline;
+diff --git a/examples/shanraq-http/Cargo.toml b/examples/shanraq-http/Cargo.toml
+index 470522c..844a334 100644
+--- a/examples/shanraq-http/Cargo.toml
++++ b/examples/shanraq-http/Cargo.toml
+@@ -30,7 +30,7 @@ serde_json = "1"
+ tokio = { version = "1", features = ["macros", "net", "io-util", "rt", "signal", "time", "sync"] }
+ 
+ [features]
+-latency-profile = []
++latency-profile = ["shanraq-recovery/latency-profile"]
+ cluster = ["shanraq-recovery/mtls"]
+ 
+ [dev-dependencies]
+diff --git a/examples/shanraq-http/src/latency.rs b/examples/shanraq-http/src/latency.rs
+index 6dd0628..c0d9403 100644
+--- a/examples/shanraq-http/src/latency.rs
++++ b/examples/shanraq-http/src/latency.rs
+@@ -29,6 +29,7 @@ impl Samples {
+     }
+ }
+ 
++pub(crate) static DRAIN: Samples = Samples::new();
+ pub(crate) static WAIT: Samples = Samples::new();
+ pub(crate) static GROUP: Samples = Samples::new();
+ pub(crate) static SUBMIT: Samples = Samples::new();
+@@ -39,6 +40,8 @@ pub(crate) static DELIVERY: Samples = Samples::new();
+ pub fn snapshot() -> serde_json::Value {
+     serde_json::json!({
+         "queue_ns": WAIT.snapshot(),
++        "journal_ns": shanraq_recovery::consensus::journal_timings(),
++        "worker_drain_ns": DRAIN.snapshot(),
+         "group_size": GROUP.snapshot(),
+         "submit_ns": SUBMIT.snapshot(),
+         "local_batch_ns": VOTERS.snapshot(),
+diff --git a/examples/shanraq-http/src/local.rs b/examples/shanraq-http/src/local.rs
+index 5becf66..4d45ad4 100644
+--- a/examples/shanraq-http/src/local.rs
++++ b/examples/shanraq-http/src/local.rs
+@@ -94,6 +94,8 @@ impl Local {
+     // Single submissions and grouped writes share the same bounded lanes.
+     // Always drain both replies before reusing either lane.
+     fn dispatch(&mut self, frames: Frames, payload: Option<Arc<[u8]>>) -> Replies {
++        #[cfg(feature = "latency-profile")]
++        let payload_is_batch = payload.is_some();
+         let [a, b, c] = frames;
+         let [x, y] = &self.lanes;
+         let sent_x = a.is_some_and(|h| x.send(h, payload.clone()));
+@@ -106,7 +108,14 @@ impl Local {
+             .ok()
+             .flatten()
+         });
+-        [x.finish(sent_x), y.finish(sent_y), z]
++        #[cfg(feature = "latency-profile")]
++        let waiting = payload_is_batch.then(std::time::Instant::now);
++        let replies = [x.finish(sent_x), y.finish(sent_y), z];
++        #[cfg(feature = "latency-profile")]
++        if let Some(start) = waiting {
++            crate::latency::DRAIN.elapsed(start);
++        }
++        replies
+     }
+ }
+ 

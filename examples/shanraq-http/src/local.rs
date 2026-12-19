@@ -94,6 +94,8 @@ impl Local {
     // Single submissions and grouped writes share the same bounded lanes.
     // Always drain both replies before reusing either lane.
     fn dispatch(&mut self, frames: Frames, payload: Option<Arc<[u8]>>) -> Replies {
+        #[cfg(feature = "latency-profile")]
+        let payload_is_batch = payload.is_some();
         let [a, b, c] = frames;
         let [x, y] = &self.lanes;
         let sent_x = a.is_some_and(|h| x.send(h, payload.clone()));
@@ -106,7 +108,14 @@ impl Local {
             .ok()
             .flatten()
         });
-        [x.finish(sent_x), y.finish(sent_y), z]
+        #[cfg(feature = "latency-profile")]
+        let waiting = payload_is_batch.then(std::time::Instant::now);
+        let replies = [x.finish(sent_x), y.finish(sent_y), z];
+        #[cfg(feature = "latency-profile")]
+        if let Some(start) = waiting {
+            crate::latency::DRAIN.elapsed(start);
+        }
+        replies
     }
 }
 

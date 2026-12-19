@@ -1,0 +1,42 @@
+diff --git a/examples/shanraq-http/src/api.rs b/examples/shanraq-http/src/api.rs
+index bf1cb81..3ad8204 100644
+--- a/examples/shanraq-http/src/api.rs
++++ b/examples/shanraq-http/src/api.rs
+@@ -372,10 +372,6 @@ impl BurstProbe {
+         }
+     }
+ 
+-    fn for_writer(coalesce: bool, limit: usize) -> Self {
+-        Self::new(cfg!(feature = "burst-start") && coalesce && limit == crate::BURST_LIMIT)
+-    }
+-
+     fn begin(self, recent: usize, post: bool) -> bool {
+         self.armed && recent == 0 && post
+     }
+@@ -426,7 +422,7 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool
+     let limit = queue.max_capacity().min(shanraq_recovery::MAX_GROUP);
+     let mut pending = Vec::with_capacity(limit);
+     let mut previous: Option<(tokio::time::Instant, usize)> = None;
+-    let mut probe = BurstProbe::for_writer(coalesce, limit);
++    let mut probe = BurstProbe::new(cfg!(feature = "burst-start") && coalesce);
+     while let Some(first) = queue.blocking_recv() {
+         let ready = 1 + queue.len();
+         let recent = previous
+@@ -700,17 +696,6 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn probes_require_a_grouped_128_session_writer_and_explicit_opt_in() {
+-        for (grouped, limit) in [(false, 64), (true, 64), (false, 128), (true, 128)] {
+-            let mut probe = BurstProbe::for_writer(grouped, limit);
+-            let eligible = cfg!(feature = "burst-start") && grouped && limit == 128;
+-            assert_eq!(probe.begin(0, true), eligible);
+-            probe.observe(true, limit);
+-            assert_eq!(probe.begin(0, true), eligible);
+-        }
+-    }
+-
+     #[test]
+     fn sparse_posts_disarm_probes_until_another_real_group() {
+         let mut probe = BurstProbe::new(true);

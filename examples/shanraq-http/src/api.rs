@@ -345,7 +345,7 @@ fn collection_window(target: usize) -> std::time::Duration {
 }
 
 // Follow recent demand, including non-power-of-two bursts.
-// Without recent demand, an isolated job never starts a timer.
+// The optional startup probe has its own bounded collection policy.
 fn gather_target(recent: usize, ready: usize, limit: usize) -> usize {
     if recent >= 4 && ready <= recent {
         recent.min(limit)
@@ -356,8 +356,60 @@ fn gather_target(recent: usize, ready: usize, limit: usize) -> usize {
     }
 }
 
-// Called only on the dedicated blocking writer. An arriving read wakes it
-// immediately and fences the group. Arrivals cannot extend the deadline.
+// Probe once at startup, then re-arm only after actual grouped demand.
+// A sparse stream should not pay the probe cost again on every payment.
+#[derive(Clone, Copy)]
+struct BurstProbe {
+    armed: bool,
+    enabled: bool,
+}
+
+impl BurstProbe {
+    fn new(enabled: bool) -> Self {
+        Self {
+            armed: enabled,
+            enabled,
+        }
+    }
+
+    fn for_writer(coalesce: bool, limit: usize) -> Self {
+        Self::new(cfg!(feature = "burst-start") && coalesce && limit == crate::BURST_LIMIT)
+    }
+
+    fn begin(self, recent: usize, post: bool) -> bool {
+        self.armed && recent == 0 && post
+    }
+
+    fn observe(&mut self, post: bool, demand: usize) {
+        if post {
+            self.armed = self.enabled && demand >= 4;
+        }
+    }
+}
+
+// Only actual pending posts can earn a longer collection window. All
+// thresholds refer to one start time, even when demand grows quickly.
+fn collection_wait(
+    learning: bool,
+    pending: usize,
+    target: usize,
+    limit: usize,
+) -> Option<std::time::Duration> {
+    if pending == 0 || pending >= limit {
+        return None;
+    }
+    if learning {
+        return Some(match pending {
+            1 => std::time::Duration::from_micros(750),
+            2..=15 => WINDOW * 2,
+            _ => collection_window(limit) * 2,
+        });
+    }
+    (pending < target).then(|| collection_window(target))
+}
+
+// Called on the dedicated blocking writer. Reads wake it immediately.
+// Every deadline is relative to the first dequeue, never the last arrival.
 fn receive_until(queue: &mut mpsc::Receiver<Job>, deadline: tokio::time::Instant) -> Option<Job> {
     if tokio::time::Instant::now() >= deadline {
         return None;
@@ -374,6 +426,7 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool
     let limit = queue.max_capacity().min(shanraq_recovery::MAX_GROUP);
     let mut pending = Vec::with_capacity(limit);
     let mut previous: Option<(tokio::time::Instant, usize)> = None;
+    let mut probe = BurstProbe::for_writer(coalesce, limit);
     while let Some(first) = queue.blocking_recv() {
         let ready = 1 + queue.len();
         let recent = previous
@@ -384,8 +437,9 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool
         } else {
             0
         };
-        let deadline =
-            (target > 0).then(|| tokio::time::Instant::now() + collection_window(target));
+        let post = matches!(first.action, Action::Post { .. });
+        let learning = probe.begin(recent, post);
+        let started = (target > 0 || learning).then(tokio::time::Instant::now);
         let budget = if coalesce {
             limit
         } else {
@@ -394,10 +448,8 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool
         let mut next = Some(first);
         for _ in 0..budget {
             let Some(job) = next.take().or_else(|| queue.try_recv().ok()).or_else(|| {
-                if pending.is_empty() || pending.len() >= target {
-                    return None;
-                }
-                receive_until(&mut queue, deadline?)
+                let wait = collection_wait(learning, pending.len(), target, limit)?;
+                receive_until(&mut queue, started? + wait)
             }) else {
                 break;
             };
@@ -426,6 +478,7 @@ fn run_writer(mut engine: Engine, mut queue: mpsc::Receiver<Job>, coalesce: bool
             break;
         }
         let demand = flush(&mut engine, &mut pending, &queue);
+        probe.observe(post, demand);
         previous = (coalesce && demand >= 4).then(|| (tokio::time::Instant::now(), demand));
     }
 }
@@ -630,7 +683,54 @@ mod tests {
     }
 
     #[test]
-    fn only_large_group_targets_extend_collection() {
+    fn collection_wait_is_bounded_and_requires_live_posts() {
+        for limit in [64, 128] {
+            assert_eq!(collection_wait(true, 0, 0, limit), None);
+            assert_eq!(collection_wait(false, 1, 0, limit), None);
+            assert_eq!(collection_wait(false, 4, 4, limit), None);
+            assert_eq!(collection_wait(false, 3, 64, limit), Some(WINDOW));
+            assert_eq!(collection_wait(true, 1, 0, limit).unwrap().as_micros(), 750);
+            assert_eq!(collection_wait(true, 2, 0, limit), Some(WINDOW * 2));
+            assert_eq!(collection_wait(true, 15, 0, limit), Some(WINDOW * 2));
+            assert_eq!(
+                collection_wait(true, 16, 0, limit),
+                Some(collection_window(limit) * 2)
+            );
+            assert_eq!(collection_wait(true, limit, 0, limit), None);
+        }
+    }
+
+    #[test]
+    fn probes_require_a_grouped_128_session_writer_and_explicit_opt_in() {
+        for (grouped, limit) in [(false, 64), (true, 64), (false, 128), (true, 128)] {
+            let mut probe = BurstProbe::for_writer(grouped, limit);
+            let eligible = cfg!(feature = "burst-start") && grouped && limit == 128;
+            assert_eq!(probe.begin(0, true), eligible);
+            probe.observe(true, limit);
+            assert_eq!(probe.begin(0, true), eligible);
+        }
+    }
+
+    #[test]
+    fn sparse_posts_disarm_probes_until_another_real_group() {
+        let mut probe = BurstProbe::new(true);
+        assert!(!probe.begin(0, false));
+        probe.observe(false, 0);
+        assert!(probe.begin(0, true));
+        probe.observe(true, 0);
+        assert!(!probe.begin(0, true));
+        probe.observe(true, 4);
+        assert!(probe.begin(0, true));
+        assert!(!probe.begin(4, true));
+        probe.observe(true, 0);
+        assert!(!probe.begin(0, true));
+        let mut off = BurstProbe::new(false);
+        off.observe(true, 128);
+        assert!(!off.begin(0, true));
+    }
+
+    #[test]
+    fn only_large_recent_targets_extend_regular_collection() {
         for n in 1..=crate::BURST_LIMIT {
             let ms = if n <= 64 { 2 } else { 4 };
             assert_eq!(collection_window(n).as_millis(), ms);

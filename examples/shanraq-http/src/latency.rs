@@ -29,6 +29,7 @@ impl Samples {
     }
 }
 
+pub(crate) static DRAIN: Samples = Samples::new();
 pub(crate) static WAIT: Samples = Samples::new();
 pub(crate) static GROUP: Samples = Samples::new();
 pub(crate) static SUBMIT: Samples = Samples::new();
@@ -39,6 +40,8 @@ pub(crate) static DELIVERY: Samples = Samples::new();
 pub fn snapshot() -> serde_json::Value {
     serde_json::json!({
         "queue_ns": WAIT.snapshot(),
+        "journal_ns": shanraq_recovery::consensus::journal_timings(),
+        "worker_drain_ns": DRAIN.snapshot(),
         "group_size": GROUP.snapshot(),
         "submit_ns": SUBMIT.snapshot(),
         "local_batch_ns": VOTERS.snapshot(),

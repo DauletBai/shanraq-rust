@@ -6,14 +6,16 @@ Run from this directory on macOS or Linux with Python 3.11+, a C toolchain and R
 rustup toolchain install 1.99.0 --profile minimal
 export RUSTUP_TOOLCHAIN=1.99.0
 cargo fetch --locked
-python3 run.py --smoke
-python3 run.py > first.json
-python3 run.py > repeat.json
+python3 -B paired.py --burst
 ```
 
-On macOS pass `--require-ac` to each timed run. The harness checks for external power and Low Power Mode off at every group boundary. A smoke run checks the protocol with 16 requests and one round. Never include it in a ranking.
+The paired command is the default comparison. On macOS use `--local` for a local series on stable battery power with Low Power Mode off. Use the individual runner commands below only for debugging or reproducing an archive. A smoke test checks correctness and cannot establish a ranking.
 
-The separate [XXXVI payment study](../results/xxxvi/README.md) and [XXXVII writer comparison](../results/xxxvii/README.md) use the load client’s `sustained` mode with disposable server builds. Only that mode permits up to 128 persistent clients and 65,536 payments. The adapter comparison retains its original workload and limits.
+The separate [XXXVI payment study](../results/xxxvi/README.md) and [XXXVII writer comparison](../results/xxxvii/README.md) use the load client’s `sustained` mode with disposable server builds. The sustained mode permits 65,536 payments. The adapter comparison also supports 128 persistent clients with shorter workloads via `--burst`.
+
+## Transport policy
+
+New optimization work targets Shanraq Native. Retain Shanraq Hyper in parity and regression checks because it is the current sandbox default. Direct Hyper is a separate control for routing overhead. Keep both labels explicit in reports.
 
 ## What changes between rows
 
@@ -87,11 +89,32 @@ cargo build --release --locked --offline --manifest-path benchmarks/cross/Cargo.
 python3 benchmarks/cross/profile_native.py target/release/shanraq-http benchmarks/cross/target/release/load --clients 64 > profile.json
 ```
 
-The client sends 1,024 synthetic payments without warmup, checks every receipt and closes the sockets. The runner requests a graceful shutdown, checks all three journal histories and emits the client samples and server stages. Choose 16, 32 or 64 clients. Each stage has a separate bounded sample buffer. No credentials or payment bodies are recorded.
+The client sends 1,024 synthetic payments without warmup, checks every receipt and closes the sockets. The runner requests a graceful shutdown, checks all three journal histories and emits the client samples and server stages. Choose 16, 32, 64 or 128 clients. The 128-client run also raises the local session limit to 128. Each stage has a separate bounded sample buffer. No credentials or payment bodies are recorded.
 
 - `queue_ns` measures each admitted post from the start of the channel send through the start of its group, including backpressure.
 - `group_size` and `submit_ns` describe each group and the duration of the engine submission, including authorization and settlement.
 - `local_batch_ns` measures the local parallel voter calls through the final join for grouped journal writes. This is a subset of submission time. Single writes have no batch sample.
+- `journal_ns` holds one list for each voter (0, 1, 2). Each entry contains three durations in nanoseconds for a successful batch. They cover validation and encoding through capacity reservation, the append via `write_all`, and the subsequent `sync_all`. Single commands are excluded. The lists have no cross-process or cross-book correlation IDs. Use one fresh sandbox per run.
+- `worker_drain_ns` measures the remaining wait for both worker replies after the inline voter completes. This overlaps journal work and includes scheduling. It does not measure total worker CPU time. Do not add these timings to submission time.
 - `native_delivery_ns` spans response encoding and the socket write on the server. It excludes network delivery to the client.
 
 The series have different units of observation and no cross-stage request identifiers. Do not add their percentiles. A slow group can delay many queued requests.
+
+## Repeated comparisons
+
+Use `python3 -B paired.py --burst` from this directory for a new six-adapter comparison. The command builds in a temporary Cargo target with the locked dependencies. Reserve enough disk for a full release build. It runs the forward and mirrored suites consecutively, requires stable external power with Low Power Mode disabled on macOS and writes Markdown to standard output. For local battery diagnostics pass `--local`. The runner discards the temporary build and both series after reporting.
+
+A and B are repeat measurements of the same executables. Compare their individual throughput and p99 columns before reading the pooled median. The verifier checks run order, timings, socket counts, receipts, binary hashes and non-overlapping recording windows. A leader change is a reason to repeat the experiment. A repeated lead alone cannot establish significance. Direct Hyper and Shanraq Hyper are separate adapters.
+
+For a code change, keep each build in its own target directory. Use one load client. Cross build order independently with workload and transport order. Keep the connection count, warmup, request count, compiler, disk and power policy fixed. Check baseline variability with identical executables before drawing conclusions. Repeat in separate sessions. Report a matched change only for that workload, alongside p99, error counts and recovery checks. A historical median belongs in a separate column. Compare sustained payments separately from short bursts.
+
+The legacy single-series commands remain available for archive verification. Legacy reports lack executable hashes and end timestamps. They cannot be mixed with the new paired format.
+
+## Dedicated-host protocol (planned)
+
+The current driver binds and connects to loopback only. A successful local run is a functional check for this protocol. It cannot establish network capacity.
+
+* Use a dedicated load generator and a separate, fixed application host. Cycle all six release adapters on that host one at a time. Pin identical CPU, memory, worker count, TLS policy and connection limits. Record host model, OS, compiler, binary hashes and network RTT. Check that the generator and the link have spare capacity.
+* Measure routing (plaintext), JSON serialization and database reads or writes separately. Only JSON and synthetic settlement are available in this suite today. Use one shared database host with identical fixtures and pool settings for database tests. A settlement test needs the generator, one API coordinator and three independent voters with separate disks. Use private addresses, authenticated links and synthetic data only.
+* Run a pilot to set fixed rates before scoring. Separate cold start from steady state. Warm for 30 seconds and sample for at least 120 seconds per repetition. Rotate adapter positions in two mirrored six-round series. Match connection policy, request bytes, response validation and persistence guarantees. First measure repeatability with identical binaries. Compare two versions in the same session with independently balanced version and workload order.
+* Report offered and completed requests per second, dropped arrivals, errors, timeouts, latency p50/p95/p99, server CPU time, peak RSS and network traffic. Use independent scheduling to measure latency at fixed arrival rates, including queueing from scheduled arrival. Keep closed-loop saturation results separate. Include both series, per-round ranges and uncertainty. Reject unverified payments and check all receipts and balances after restart. Do not combine results from different machines or discard slow rounds.

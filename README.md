@@ -17,9 +17,11 @@ A small Rust foundation for exploring central bank settlement and commercial ban
 
 Explore the [Rust overview](https://shanraq.com/rust) and the [recorded settlement walkthrough](https://shanraq.com/examples/settlement). Use synthetic data only. This research prototype does not process live payments.
 
-[Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) on synthetic JSON requests and authenticated payments. The [local HTTP sandbox](examples/shanraq-http/README.md#select-a-transport) also offers an experimental HTTP/1.1 transport. Run the [six-way comparison](benchmarks/cross/README.md#native-transport) to keep the Hyper-backed Shanraq control in the same series. Use the [keep-alive comparison](benchmarks/cross/README.md#persistent-connections) with `--burst` to test socket reuse with up to 128 clients. See the [leaders by metric and direct Hyper history](benchmarks/results/xxxix/leaders.md). The [separate benchmark workspace](benchmarks/cross/README.md) uses Rust 1.99 with a pinned dependency graph for Shanraq, Hyper, Axum, Laravel Rust and Actix Web.
+[Shanraq Native](examples/shanraq-http/README.md#select-a-transport) is the focus of new HTTP performance work. The experimental HTTP/1.1 transport is opt-in. Shanraq Hyper remains the sandbox default for compatibility and a regression control. Direct Hyper isolates the cost of the router. We maintain the Hyper adapter for correctness and compatibility without a parallel optimization track.
 
-[Benchmark archive](benchmarks/results) · Inspect all six HTTP adapters, paired writer and response delivery comparisons and raw timings from stages XXIX–XXXIX. Compare [short payment bursts](benchmarks/results/xxxv/README.md), [full-book recovery](benchmarks/results/xxxvi/README.md), [adaptive group commit](benchmarks/results/xxxvii/README.md) and [large bursts and tail latency](benchmarks/results/xxxviii/README.md) separately from the adapter ranking.
+[Compare HTTP adapters](https://shanraq.com/rust/benchmarks#cross) · [XLIII summary](benchmarks/results/xliii/README.md) · [Run two mirrored series](benchmarks/cross/README.md). The separate benchmark workspace uses Rust 1.99 with pinned dependencies. Treat loopback measurements as local comparisons.
+
+[Benchmark archive](benchmarks/results) · Inspect all six HTTP adapters, paired writer and response delivery comparisons and raw timings from stages XXIX–XLII. Compare [short payment bursts](benchmarks/results/xxxv/README.md), [full-book recovery](benchmarks/results/xxxvi/README.md), [adaptive group commit](benchmarks/results/xxxvii/README.md) and [large bursts and tail latency](benchmarks/results/xxxviii/README.md) separately from the adapter ranking.
 
 ## Run offline
 

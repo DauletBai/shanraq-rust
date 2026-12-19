@@ -2,6 +2,18 @@
 //! A group is a transport optimization, never an atomic business transaction.
 use super::*;
 
+// Separate per-voter buffers keep the diagnostic off the shared write path.
+#[cfg(feature = "latency-profile")]
+static TIMINGS: [std::sync::Mutex<Vec<[u64; 3]>>; 3] =
+    [const { std::sync::Mutex::new(Vec::new()) }; 3];
+
+/// Process-local samples by voter, collected after draining a diagnostic run.
+/// First 1,024 successful batches per voter: preparation, write_all, sync_all (ns).
+#[cfg(feature = "latency-profile")]
+pub fn journal_timings() -> [Vec<[u64; 3]>; 3] {
+    std::array::from_fn(|id| TIMINGS[id].lock().unwrap().clone())
+}
+
 pub(super) const BATCH: u8 = 7;
 
 /// Deliver each header and the same ordered command bytes to the indicated
@@ -31,6 +43,8 @@ impl Voter {
         header: &Request,
         payload: &[u8],
     ) -> Result<Option<Reply>, Error> {
+        #[cfg(feature = "latency-profile")]
+        let started = std::time::Instant::now();
         if self.disabled {
             return Err(Error::RecoveryRequired);
         }
@@ -67,8 +81,24 @@ impl Voter {
         // allocation or incremental growth between sync and the local reply.
         self.votes.reserve(records.len());
         self.disabled = true;
+        #[cfg(feature = "latency-profile")]
+        let prepared = std::time::Instant::now();
         self.file.write_all(bytes)?;
+        #[cfg(feature = "latency-profile")]
+        let written = std::time::Instant::now();
         self.file.sync_all()?;
+        #[cfg(feature = "latency-profile")]
+        {
+            let synced = std::time::Instant::now();
+            let mut times = TIMINGS[usize::from(self.id)].lock().unwrap();
+            if times.len() < 1024 {
+                times.push([
+                    (prepared - started).as_nanos() as u64,
+                    (written - prepared).as_nanos() as u64,
+                    (synced - written).as_nanos() as u64,
+                ]);
+            }
+        }
         self.head = head;
         for &record in records {
             self.votes.push((self.ballot, record));
